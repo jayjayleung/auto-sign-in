@@ -684,18 +684,7 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("原因：", safeMessage(draft.failure));
             return;
         }
-        // 配图：能截到试用图就用试用图，截不到再退回产品封面。两种都先镜像成站内图再放进去。
-        String images = "";
-        if (plan.image) {
-            // 优先级：本次试用截图 → 产品官网首图 → 平台封面
-            images = uploadScreenshot(shot, token, target);
-            if (images.isEmpty() && trial.record.ok && StrUtil.isNotBlank(trial.record.imageUrl)) {
-                images = mirrorImage(token, trial.record.imageUrl, target.id);
-            }
-            if (images.isEmpty() && StrUtil.isNotBlank(target.imageUrl)) {
-                images = mirrorImage(token, target.imageUrl, target.id);
-            }
-        }
+        String images = plan.image ? resolveImages(token, target, shot, trial) : "";
         JSONObject body = JSONUtil.createObj()
                 .set("content", WatchaDocuments.review(draft.title, draft.paragraphs, plan, target.name))
                 .set("vote_value", draft.voteValue)
@@ -706,6 +695,21 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("今日猹评：试运行未提交 ", sanitize(target.name), "（", plan.toString(), "）");
             return;
         }
+        submitReview(token, target, body, plan, run);
+        run.trialSummary = trial.record.ok ? trial.record.summary : "";
+        run.block.addLine("今日猹评：已发布 ", sanitize(target.name), "（", plan.toString(), "）");
+        System.out.println("[观猹] 已发布猹评：" + sanitize(target.name) + "（" + plan + "）");
+    }
+
+    /**
+     * 等够随机延迟后提交猹评，并把结果记进台账。
+     * <p>
+     * 台账记的是「服务端返回的真实 review id」，不是本地猜的：下次运行要靠它核对
+     * 这条猹评还在不在。刚提交时列表可能有延迟，查不到 id 就先不记，
+     * 下一轮 reconcileLedger 会补上。
+     */
+    private void submitReview(String token, LoadedProduct target, JSONObject body,
+                              WatchaReviewPlan plan, QuestRun run) {
         awaitReviewDelay(plan.delayMinutes);
         postData("/api/v2/products/" + target.id + "/reviews", body, token,
                 "/products/" + target.id, "发布猹评");
@@ -715,12 +719,29 @@ public class WatchaCheckInTask extends CheckInTask {
         if (createdId > 0) {
             ledger.record(createdId, target.id, java.time.Instant.now().toString());
             ledger.save(new File(stateDir, LEDGER_FILE));
-        } else {
-            System.out.println("[观猹] 猹评提交成功，但列表里还没查到（服务端可能有延迟）");
+            return;
         }
-        run.trialSummary = trial.record.ok ? trial.record.summary : "";
-        run.block.addLine("今日猹评：已发布 ", sanitize(target.name), "（", plan.toString(), "）");
-        System.out.println("[观猹] 已发布猹评：" + sanitize(target.name) + "（" + plan + "）");
+        System.out.println("[观猹] 猹评提交成功，但列表里还没查到（服务端可能有延迟）");
+    }
+
+    /**
+     * 按优先级取配图：本次试用截图 → 产品官网首图 → 平台封面。
+     * <p>
+     * 三级回退是有意的：试用截图最能证明「真的用过」，拿不到才退回官网图；
+     * 再拿不到才用平台封面。任何一级都要先镜像成站内图再提交，
+     * 否则观猹会因为外链图片拿不到而拒收。
+     *
+     * @return 逗号分隔的站内图地址；全都没有时返回空串
+     */
+    private String resolveImages(String token, LoadedProduct target, File shot, TrialCapture trial) {
+        String images = uploadScreenshot(shot, token, target);
+        if (images.isEmpty() && trial.record.ok && StrUtil.isNotBlank(trial.record.imageUrl)) {
+            images = mirrorImage(token, trial.record.imageUrl, target.id);
+        }
+        if (images.isEmpty() && StrUtil.isNotBlank(target.imageUrl)) {
+            images = mirrorImage(token, target.imageUrl, target.id);
+        }
+        return images;
     }
 
     /**
