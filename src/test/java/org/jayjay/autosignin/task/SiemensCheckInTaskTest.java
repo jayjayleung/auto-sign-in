@@ -170,14 +170,8 @@ public class SiemensCheckInTaskTest {
     }
 
     private static boolean siemensEnabled(SiemensCheckInTask task) {
-        try {
-            java.lang.reflect.Method method =
-                    SiemensCheckInTask.class.getDeclaredMethod("siemensEnabled");
-            method.setAccessible(true);
-            return (Boolean) method.invoke(task);
-        } catch (Exception e) {
-            throw new AssertionError(e);
-        }
+        // 包级可见的判定方法直接调用，不再反射。
+        return task.siemensEnabled();
     }
 
     @Test
@@ -317,14 +311,8 @@ public class SiemensCheckInTaskTest {
             java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"));
             Map<String, String> environment = environment();
             SiemensCheckInTask utcTask = new SiemensCheckInTask(environment, baseUrl, true);
-            java.lang.reflect.Method mark =
-                    SiemensCheckInTask.class.getDeclaredMethod("markRanToday");
-            mark.setAccessible(true);
-            mark.invoke(utcTask);
-            java.lang.reflect.Method ran =
-                    SiemensCheckInTask.class.getDeclaredMethod("alreadyRanToday");
-            ran.setAccessible(true);
-            assertEquals(true, ran.invoke(utcTask));
+            utcTask.markRanToday();
+            assertEquals("标记要按北京时间算当天", true, utcTask.alreadyRanToday());
 
             // 标记文件里存的应该是北京时间的当天，而不是 UTC 的当天。
             java.nio.file.Path marker = SiemensCheckInTask.stateDir().resolve("siemens-ran-"
@@ -356,15 +344,10 @@ public class SiemensCheckInTaskTest {
             ContentBank bank = new ContentBank(task, file);
             // 直接构造一个含重复标题的数组，验证 append 的返回值语义。
             JSONArray items = JSONUtil.parseArray("[{\"kind\":\"ask\",\"title\":\"同一条\",\"body\":\"正文\",\"status\":\"ready\"}]");
-            java.lang.reflect.Field field = ContentBank.class.getDeclaredField("items");
-            field.setAccessible(true);
-            field.set(bank, items);
+            bank.items = items;
 
-            java.lang.reflect.Method append = ContentBank.class.getDeclaredMethod(
-                    "append", String.class, String.class, String.class, String.class);
-            append.setAccessible(true);
-            assertEquals(false, append.invoke(bank, "ask", "同一条", "另一段正文", "ready"));
-            assertEquals(true, append.invoke(bank, "ask", "新标题", "正文", "ready"));
+            assertEquals(false, bank.append("ask", "同一条", "另一段正文", "ready"));
+            assertEquals(true, bank.append("ask", "新标题", "正文", "ready"));
             assertEquals(2, items.size());
         } finally {
             java.nio.file.Files.deleteIfExists(file);
@@ -510,11 +493,7 @@ public class SiemensCheckInTaskTest {
                 SiemensCheckInTask task = new SiemensCheckInTask(environment, baseUrl);
                 ContentBank bank = new ContentBank(task, file);
 
-                java.lang.reflect.Method generate = ContentBank.class.getDeclaredMethod(
-                        "generate", String.class, int.class);
-                generate.setAccessible(true);
-                @SuppressWarnings("unchecked")
-                List<String[]> generated = (List<String[]>) generate.invoke(bank, ContentBank.ASK, 1);
+                List<String[]> generated = bank.generate(ContentBank.ASK, 1);
 
                 assertEquals(1, generated.size());
                 assertEquals("备用模型标题", generated.get(0)[0]);
@@ -623,46 +602,35 @@ public class SiemensCheckInTaskTest {
             String b = "1579302";
             String c = "1820814";
             java.time.LocalDate today = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
-            java.lang.reflect.Constructor<SiemensPipeline> ctor =
-                    SiemensPipeline.class.getDeclaredConstructor(SiemensCheckInTask.class);
-            ctor.setAccessible(true);
-            SiemensPipeline pipeline = ctor.newInstance(task);
-            java.lang.reflect.Field field = SiemensPipeline.class.getDeclaredField("file");
-            field.setAccessible(true);
-            field.set(pipeline, file);
+            SiemensPipeline pipeline = new SiemensPipeline(task, file);
 
-            java.lang.reflect.Method allowed =
-                    SiemensPipeline.class.getDeclaredMethod("siblingCommentAllowed", String.class);
-            allowed.setAccessible(true);
-            java.lang.reflect.Method mark =
-                    SiemensPipeline.class.getDeclaredMethod("markSiblingComment", String.class);
-            mark.setAccessible(true);
+
 
             // 从没互评过：三个账号都允许。
             for (String uid : new String[]{a, b, c}) {
-                assertTrue(uid + " 首次应允许", (Boolean) allowed.invoke(pipeline, uid));
+                assertTrue(uid + " 首次应允许", pipeline.siblingCommentAllowed(uid));
             }
 
             // 三个账号今天一起评过：当天再跑谁都不允许，保证同一天不重复。
             for (String uid : new String[]{a, b, c}) {
-                mark.invoke(pipeline, uid);
+                pipeline.markSiblingComment(uid);
             }
             for (String uid : new String[]{a, b, c}) {
-                assertFalse(uid + " 当天已评过不应再评", (Boolean) allowed.invoke(pipeline, uid));
+                assertFalse(uid + " 当天已评过不应再评", pipeline.siblingCommentAllowed(uid));
             }
 
             // 第二天（隔天休息日）：三个账号一起休息，不会只有某一个偷跑。
             setCommentDates(file, today.minusDays(1), a, b, c);
             resetStore(pipeline);
             for (String uid : new String[]{a, b, c}) {
-                assertFalse(uid + " 休息日不应互评", (Boolean) allowed.invoke(pipeline, uid));
+                assertFalse(uid + " 休息日不应互评", pipeline.siblingCommentAllowed(uid));
             }
 
             // 后天（隔天开口日）：三个账号一起恢复。
             setCommentDates(file, today.minusDays(2), a, b, c);
             resetStore(pipeline);
             for (String uid : new String[]{a, b, c}) {
-                assertTrue(uid + " 开口日应允许互评", (Boolean) allowed.invoke(pipeline, uid));
+                assertTrue(uid + " 开口日应允许互评", pipeline.siblingCommentAllowed(uid));
             }
 
             // 错位状态（A/C 是 2 天前、B 是 1 天前）：日历取最早那天当锚点，所以今天是开口日。
@@ -672,10 +640,10 @@ public class SiemensCheckInTaskTest {
             setCommentDates(file, today.minusDays(2), a, c);
             resetStore(pipeline);
             assertTrue(a + " 错位状态下日历开口、自身已满间隔，应允许",
-                    (Boolean) allowed.invoke(pipeline, a));
+                    pipeline.siblingCommentAllowed(a));
             assertTrue(c + " 错位状态下日历开口、自身已满间隔，应允许",
-                    (Boolean) allowed.invoke(pipeline, c));
-            assertFalse(b + " 昨天刚评过，不应连续两天评", (Boolean) allowed.invoke(pipeline, b));
+                    pipeline.siblingCommentAllowed(c));
+            assertFalse(b + " 昨天刚评过，不应连续两天评", pipeline.siblingCommentAllowed(b));
         } finally {
             java.nio.file.Files.deleteIfExists(file);
             java.nio.file.Files.deleteIfExists(dir);
@@ -699,10 +667,9 @@ public class SiemensCheckInTaskTest {
     }
 
     /** 清掉内存缓存，让下次读取以文件为准。 */
-    private static void resetStore(SiemensPipeline pipeline) throws Exception {
-        java.lang.reflect.Field storeField = SiemensPipeline.class.getDeclaredField("store");
-        storeField.setAccessible(true);
-        storeField.set(pipeline, null);
+    private static void resetStore(SiemensPipeline pipeline) {
+        // store 是包级字段，直接置空即可，不再反射。
+        pipeline.store = null;
     }
 
     @Test
@@ -713,19 +680,10 @@ public class SiemensCheckInTaskTest {
         java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("pipeline");
         java.nio.file.Path file = dir.resolve(SiemensPipeline.FILE_NAME);
         try {
-            java.lang.reflect.Constructor<SiemensPipeline> ctor =
-                    SiemensPipeline.class.getDeclaredConstructor(SiemensCheckInTask.class);
-            ctor.setAccessible(true);
-            SiemensPipeline pipeline = ctor.newInstance(task);
-            java.lang.reflect.Field field = SiemensPipeline.class.getDeclaredField("file");
-            field.setAccessible(true);
-            field.set(pipeline, file);
+            SiemensPipeline pipeline = new SiemensPipeline(task, file);
 
-            java.lang.reflect.Method answersMethod =
-                    SiemensPipeline.class.getDeclaredMethod("answerText", String.class, String.class);
-            answersMethod.setAccessible(true);
             // 本地假站点没有问答接口，取不到原文时必须返回空串而不是 null，调用方据此兜底。
-            assertEquals("", answersMethod.invoke(pipeline, "999999", "1"));
+            assertEquals("", pipeline.answerText("999999", "1"));
         } finally {
             java.nio.file.Files.deleteIfExists(file);
             java.nio.file.Files.deleteIfExists(dir);
@@ -745,16 +703,10 @@ public class SiemensCheckInTaskTest {
         // 站点 Q_Status：0 待解决、1 已关闭、3 已解决；只有 0 才可能采纳。
         SiemensCheckInTask task = new SiemensCheckInTask(environment(), baseUrl);
         try {
-            java.lang.reflect.Method method =
-                    SiemensPipeline.class.getDeclaredMethod("isQuestionClosed", String.class);
-            method.setAccessible(true);
-            java.lang.reflect.Constructor<SiemensPipeline> ctor =
-                    SiemensPipeline.class.getDeclaredConstructor(SiemensCheckInTask.class);
-            ctor.setAccessible(true);
-            SiemensPipeline pipeline = ctor.newInstance(task);
+            SiemensPipeline pipeline = new SiemensPipeline(task, task.stateDir().resolve("pipeline-test.json"));
             // 本地假站点没有问答接口，读不到状态时必须返回 false（继续尝试），
             // 否则一次接口抖动就会把还能采纳的问题永久标记成不可采纳。
-            assertEquals(false, method.invoke(pipeline, "999999"));
+            assertEquals(false, pipeline.isQuestionClosed("999999"));
         } catch (Exception e) {
             throw new AssertionError(e);
         }
@@ -788,22 +740,18 @@ public class SiemensCheckInTaskTest {
     @Test
     public void countsConsecutiveRejectDays() throws Exception {
         SiemensCheckInTask task = new SiemensCheckInTask(environment(), baseUrl);
-        Class<?> actions = SiemensForumActions.class;
-        java.lang.reflect.Constructor<?> ctor = actions.getDeclaredConstructor(SiemensCheckInTask.class);
-        ctor.setAccessible(true);
-        Object forum = ctor.newInstance(task);
-        java.lang.reflect.Method record = actions.getDeclaredMethod("recordReviewOutcome", boolean.class);
-        record.setAccessible(true);
+        // 构造器与 recordReviewOutcome 都是包级可见，直接调用。
+        SiemensForumActions forum = new SiemensForumActions(task);
 
         java.nio.file.Path streakFile = task.storyRejectStreakPath();
         try {
             java.nio.file.Files.deleteIfExists(streakFile);
-            assertEquals(1, record.invoke(forum, true));
-            assertEquals(2, record.invoke(forum, true));
-            assertEquals(3, record.invoke(forum, true));
+            assertEquals(1, forum.recordReviewOutcome(true));
+            assertEquals(2, forum.recordReviewOutcome(true));
+            assertEquals(3, forum.recordReviewOutcome(true));
             // 有一天放行就清零，之后重新从 1 开始。
-            assertEquals(0, record.invoke(forum, false));
-            assertEquals(1, record.invoke(forum, true));
+            assertEquals(0, forum.recordReviewOutcome(false));
+            assertEquals(1, forum.recordReviewOutcome(true));
         } finally {
             java.nio.file.Files.deleteIfExists(streakFile);
         }
@@ -933,9 +881,7 @@ public class SiemensCheckInTaskTest {
     @Test
     public void readsStoryRejectionReasonFromNotice() throws Exception {
         // 故事审核通知的正文格式：您提交的故事“标题”未通过审核,未通过原因：xxx。
-        java.lang.reflect.Field field = SiemensForumActions.class.getDeclaredField("STORY_REVIEW");
-        field.setAccessible(true);
-        java.util.regex.Pattern pattern = (java.util.regex.Pattern) field.get(null);
+        java.util.regex.Pattern pattern = SiemensForumActions.STORY_REVIEW;
 
         java.util.regex.Matcher rejected = pattern.matcher(
                 "您好！ 您提交的故事“深夜排查组网风暴干扰”未通过审核,未通过原因：非原创内容。 建议您重新编辑后再次提交");
@@ -1062,14 +1008,7 @@ public class SiemensCheckInTaskTest {
     }
 
     private static boolean storyPostEnabled(SiemensCheckInTask task) {
-        try {
-            java.lang.reflect.Method method =
-                    SiemensCheckInTask.class.getDeclaredMethod("storyPostEnabled");
-            method.setAccessible(true);
-            return (Boolean) method.invoke(task);
-        } catch (Exception e) {
-            throw new AssertionError(e);
-        }
+        return task.storyPostEnabled();
     }
 
     @Test
@@ -1206,37 +1145,26 @@ public class SiemensCheckInTaskTest {
         // 挑不到技术帖属于「没有合适目标」，绝不能计入连续失败，
         // 否则一项跳过就会把后面本来能做的任务全部熔断。
         SiemensCheckInTask task = new SiemensCheckInTask(environment(), baseUrl);
-        java.lang.reflect.Field failedField = SiemensCheckInTask.class.getDeclaredField("lastTaskFailed");
-        failedField.setAccessible(true);
-        java.lang.reflect.Field noTargetField = SiemensCheckInTask.class.getDeclaredField("lastTaskNoTarget");
-        noTargetField.setAccessible(true);
-        java.lang.reflect.Field skippedField = SiemensCheckInTask.class.getDeclaredField("lastTaskSkipped");
-        skippedField.setAccessible(true);
-
+        // 状态字段是包级可见，直接读，不再反射。
         task.markTaskNoTarget();
-        assertEquals(false, failedField.get(task));
-        assertEquals(true, noTargetField.get(task));
-        assertEquals(false, skippedField.get(task));
+        assertEquals(false, task.lastTaskFailed);
+        assertEquals(true, task.lastTaskNoTarget);
+        assertEquals(false, task.lastTaskSkipped);
 
         // 额度受限是另一套语义，不能被混成「无目标」。
         SiemensCheckInTask other = new SiemensCheckInTask(environment(), baseUrl);
         other.markTaskSkipped();
-        assertEquals(false, noTargetField.get(other));
-        assertEquals(true, skippedField.get(other));
+        assertEquals(false, other.lastTaskNoTarget);
+        assertEquals(true, other.lastTaskSkipped);
     }
 
     @Test
     public void reportsNoTargetSeparatelyFromQuotaLimit() throws Exception {
         // 通知里两种跳过要说清，不能都写成「受每日主贴上限限制」。
         SiemensCheckInTask task = new SiemensCheckInTask(environment(), baseUrl);
-        java.lang.reflect.Field noTargetField = SiemensCheckInTask.class.getDeclaredField("noTargetTasks");
-        noTargetField.setAccessible(true);
-        java.util.Set<String> noTarget = (java.util.Set<String>) noTargetField.get(task);
-        noTarget.add(SiemensCheckInTask.TASK_REPLY_POST);
+        task.noTargetTasks.add(SiemensCheckInTask.TASK_REPLY_POST);
 
-        java.lang.reflect.Method notes = SiemensCheckInTask.class.getDeclaredMethod("skipNotes");
-        notes.setAccessible(true);
-        String text = (String) notes.invoke(task);
+        String text = task.skipNotes();
         assertTrue("应说明没有合适目标，实际：" + text, text.contains("没有合适的目标"));
         assertFalse("不能误报额度受限，实际：" + text, text.contains("主贴上限"));
         assertTrue("应点名是哪一项，实际：" + text, text.contains("论坛回帖"));
@@ -1870,13 +1798,7 @@ public class SiemensCheckInTaskTest {
     /** 用临时文件建一个轮次对象，替代默认的 /app/shared 目录。 */
     private static SiemensPipeline newPipeline(SiemensCheckInTask task, java.nio.file.Path file)
             throws Exception {
-        java.lang.reflect.Constructor<SiemensPipeline> ctor =
-                SiemensPipeline.class.getDeclaredConstructor(SiemensCheckInTask.class);
-        ctor.setAccessible(true);
-        SiemensPipeline pipeline = ctor.newInstance(task);
-        java.lang.reflect.Field field = SiemensPipeline.class.getDeclaredField("file");
-        field.setAccessible(true);
-        field.set(pipeline, file);
+        SiemensPipeline pipeline = new SiemensPipeline(task, file);
         return pipeline;
     }
 

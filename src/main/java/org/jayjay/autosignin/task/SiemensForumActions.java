@@ -40,7 +40,7 @@ final class SiemensForumActions {
      */
     private static final int REVIEW_RECENT_LIMIT = 3;
     /** 审核通知的正文是「您提交的故事“标题”未通过审核,未通过原因：xxx」。 */
-    private static final Pattern STORY_REVIEW = Pattern.compile(
+    static final Pattern STORY_REVIEW = Pattern.compile(
             "您提交的故事[“\"]([^”\"]+)[”\"](?:未通过审核[,，]未通过原因[:：]([^。]+)|(被转换为普通帖))");
     /** 我的消息列表里每条通知的链接和标题。 */
     private static final Pattern NOTICE_LINK = Pattern.compile(

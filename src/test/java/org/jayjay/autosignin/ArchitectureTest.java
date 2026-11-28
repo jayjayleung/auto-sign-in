@@ -225,6 +225,44 @@ public class ArchitectureTest {
         }
     }
 
+    /**
+     * 测试代码里不允许用反射访问内部成员。
+     * <p>
+     * 反射测试是「缺接缝」的客观标志：必须反射才能测，说明那段逻辑没有可注入的边界。
+     * 改造前有 49 处（集中在 SiemensCheckInTaskTest），全部改为「把被测成员放到包级」后清零。
+     * <p>
+     * 这条守卫的价值不在洁癖：反射测试在内部改名或签名变化时只会报
+     * NoSuchMethodException，看不出是真实回归还是重构顺手改名，掩盖真正的失败。
+     */
+    @Test
+    public void 测试代码不使用反射访问内部成员() throws Exception {
+        Path testRoot = testRoot();
+        List<String> offenders = new ArrayList<String>();
+        for (Path file : javaFiles(testRoot)) {
+            String relative = testRoot.relativize(file).toString().replace('\\', '/');
+            // 守卫自身包含这些关键字（用来检测它们），跳过。
+            if (relative.endsWith("ArchitectureTest.java")) {
+                continue;
+            }
+            String source = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            for (String line : source.split("\n")) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("*") || trimmed.startsWith("//")) {
+                    continue;
+                }
+                if (trimmed.contains("getDeclaredMethod") || trimmed.contains("getDeclaredField")
+                        || trimmed.contains("getDeclaredConstructor") || trimmed.contains("setAccessible")) {
+                    offenders.add(relative);
+                    break;
+                }
+            }
+        }
+        if (!offenders.isEmpty()) {
+            fail("测试里不要用反射访问内部成员，把被测成员改成包级可见即可：\n  "
+                    + String.join("\n  ", offenders));
+        }
+    }
+
     /** 全部 main 源文件。 */
     private static List<Path> javaFiles(Path root) throws IOException {
         List<Path> files = new ArrayList<Path>();
@@ -369,6 +407,21 @@ public class ArchitectureTest {
             }
         }
         Assume.assumeTrue("找不到 main 源码目录，跳过依赖方向检查", false);
+        return candidates[0];
+    }
+
+    /** 定位测试源码目录，用于反射守卫。 */
+    private static Path testRoot() {
+        Path[] candidates = {
+                Paths.get("src/test/java"),
+                Paths.get("..", "src/test/java")
+        };
+        for (Path candidate : candidates) {
+            if (Files.isDirectory(candidate.resolve("org/jayjay/autosignin"))) {
+                return candidate;
+            }
+        }
+        Assume.assumeTrue("找不到测试源码目录，跳过反射检查", false);
         return candidates[0];
     }
 }

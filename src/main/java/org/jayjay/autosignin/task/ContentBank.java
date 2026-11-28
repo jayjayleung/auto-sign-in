@@ -88,7 +88,7 @@ final class ContentBank {
     private final Path file;
     /** 文案接口客户端；请求构造与错误分类都在 util.AiClient 里。 */
     private final AiClient aiClient;
-    private JSONArray items;
+    JSONArray items;
 
     ContentBank(SiemensCheckInTask task, Path file) {
         this.task = task;
@@ -235,7 +235,7 @@ final class ContentBank {
      * 把一条内容入库。标题已存在或字段为空时丢弃，返回是否真的加进去了。
      * 调用方必须按返回值计数，否则会因为标题重复而虚报补充条数。
      */
-    private boolean append(String kind, String title, String body, String status) {
+    boolean append(String kind, String title, String body, String status) {
         if (StrUtil.isBlank(title) || StrUtil.isBlank(body)) {
             return false;
         }
@@ -260,7 +260,7 @@ final class ContentBank {
     // ==================== 生成 ====================
 
     /** 调外部 AI 生成 count 条内容，返回 {title, body} 列表；失败返回空列表。 */
-    private List<String[]> generate(String kind, int count) {
+    List<String[]> generate(String kind, int count) {
         // 没有外部截止时间时（库空现场应急生成）给主备两次机会，各自按单批超时封顶。
         return generate(kind, count, System.currentTimeMillis() + GENERATE_TIMEOUT_MILLIS * 2, false);
     }

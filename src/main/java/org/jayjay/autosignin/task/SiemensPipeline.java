@@ -65,11 +65,19 @@ final class SiemensPipeline {
 
     private final SiemensCheckInTask task;
     private final Path file;
-    private JSONObject store;
+    JSONObject store;
 
     SiemensPipeline(SiemensCheckInTask task) {
+        this(task, sharedDir().resolve(FILE_NAME));
+    }
+
+    /**
+     * 指定轮次文件路径。测试用这个构造器把文件指到临时目录，
+     * 不必再反射改 {@code file} 字段。
+     */
+    SiemensPipeline(SiemensCheckInTask task, Path file) {
         this.task = task;
-        this.file = sharedDir().resolve(FILE_NAME);
+        this.file = file;
     }
 
     /**
@@ -169,7 +177,7 @@ final class SiemensPipeline {
     }
 
     /** 取某条回答的正文，用于生成贴合内容的评论；取不到返回空串。 */
-    private String answerText(String qid, String aid) {
+    String answerText(String qid, String aid) {
         JSONArray answers = answers(qid);
         for (int i = 0; i < answers.size(); i++) {
             JSONObject item = answers.getJSONObject(i);
@@ -613,7 +621,7 @@ final class SiemensPipeline {
      * 站点问答接口的 Q_Status：0 待解决、1 已关闭（无满意答案）、3 已解决；
      * 只有 0 才可能采纳，读不到状态时按「还能试」处理，避免误判后彻底放弃。
      */
-    private boolean isQuestionClosed(String qid) {
+    boolean isQuestionClosed(String qid) {
         JSONArray answers = answers(qid);
         if (answers.isEmpty()) {
             return false;
@@ -749,7 +757,7 @@ final class SiemensPipeline {
      * 结果每天只有一两个账号能评，剩下的最佳答案一直排不上队。
      * 再看本账号自己有没有评过，保证同一天不会重复提交。
      */
-    private boolean siblingCommentAllowed(String uid) {
+    boolean siblingCommentAllowed(String uid) {
         LocalDate today = LocalDate.now(SHANGHAI);
         if (!isSiblingCommentDay(today)) {
             return false;
@@ -805,7 +813,7 @@ final class SiemensPipeline {
         return anchor;
     }
 
-    private void markSiblingComment(String uid) {
+    void markSiblingComment(String uid) {
         load();
         JSONObject comments = store.getJSONObject("siblingComments");
         if (comments == null) {

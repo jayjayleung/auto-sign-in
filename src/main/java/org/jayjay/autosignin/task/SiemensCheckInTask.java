@@ -222,20 +222,20 @@ public class SiemensCheckInTask extends CheckInTask {
     /** 兜底文案每种类型已经用过几次，用来在同一次运行内换着取，避免重复。 */
     private final Map<String, Integer> fallbackUses = new HashMap<>();
     private int consecutiveFailures;
-    private boolean lastTaskFailed;
+    boolean lastTaskFailed;
     /** 本次任务被站点额度挡住，既不算成功也不算失败。 */
-    private boolean lastTaskSkipped;
+    boolean lastTaskSkipped;
     /**
      * 本次任务没有合适的目标而主动跳过（例如最新帖里没有技术主题的帖子可回）。
      * 这与失败、额度受限都不同：不计入连续失败，也不会中止剩余任务。
      */
-    private boolean lastTaskNoTarget;
+    boolean lastTaskNoTarget;
     /** 本次运行是否按配置主动跳过了故事帖。 */
     private boolean storySkipped;
     /** 被额度挡下的任务，通知里单独说明，避免误报成「已提交待审核」。 */
     private final Set<String> quotaLimited = new HashSet<>();
     /** 因为没有合适目标而跳过的任务，通知里单独说明，避免误报成失败。 */
-    private final Set<String> noTargetTasks = new HashSet<>();
+    final Set<String> noTargetTasks = new HashSet<>();
     /** 本次运行已经处理过的任务代码。 */
     private final Set<String> handled = new HashSet<>();
     /** 预制内容库，懒加载。 */
@@ -579,7 +579,7 @@ public class SiemensCheckInTask extends CheckInTask {
      * 总开关，默认开启。
      * 只有显式配 false 或 0 才整体跳过，留空时保持原来的行为。
      */
-    private boolean siemensEnabled() {
+    boolean siemensEnabled() {
         String flag = environment == null ? null : environment.get(ENABLED_KEY);
         if (StrUtil.isBlank(flag)) {
             return true;
@@ -601,7 +601,7 @@ public class SiemensCheckInTask extends CheckInTask {
      * 站点对故事帖人工审核，AI 生成内容常被判非原创，想彻底不投时设
      * SIEMENS_STORY_POST=false，其余每日任务不受影响。
      */
-    private boolean storyPostEnabled() {
+    boolean storyPostEnabled() {
         String flag = environment == null ? null : environment.get(STORY_POST_KEY);
         if (StrUtil.isBlank(flag)) {
             return true;
@@ -861,7 +861,7 @@ public class SiemensCheckInTask extends CheckInTask {
      * 把「跳过但没做成」的两类原因拼成通知后缀。
      * 额度受限和无合适目标是两回事，混成一句话会让人以为明天一定重试。
      */
-    private String skipNotes() {
+    String skipNotes() {
         StringBuilder notes = new StringBuilder();
         if (!quotaLimited.isEmpty()) {
             notes.append("（受站点每日主贴上限限制，明天会重试）");
@@ -932,7 +932,7 @@ public class SiemensCheckInTask extends CheckInTask {
      * 日期固定按北京时间算：容器设了 TZ=Asia/Shanghai，而 GitHub Actions 的 runner 是 UTC，
      * 用默认时区会让同一账号在两处对「今天」的判断差 8 小时、去重标记互相不认。
      */
-    private boolean alreadyRanToday() {
+    boolean alreadyRanToday() {
         String username = environment == null ? null : environment.get(USERNAME_KEY);
         if (StrUtil.isBlank(username)) {
             return false;
@@ -950,7 +950,7 @@ public class SiemensCheckInTask extends CheckInTask {
     }
 
     /** 写入当天标记，日期口径与 {@link #alreadyRanToday()} 一致，都按北京时间取当天。 */
-    private void markRanToday() {
+    void markRanToday() {
         String username = environment == null ? null : environment.get(USERNAME_KEY);
         if (StrUtil.isBlank(username)) {
             return;
