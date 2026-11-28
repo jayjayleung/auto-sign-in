@@ -1,0 +1,34 @@
+# 日志噪声过滤规则
+#
+# 每行一条规则，命中即丢弃该行。支持两种形态：
+#   - 普通文本：包含该子串即命中（大小写敏感，与原始日志一致）
+#   - regex: 开头：按正则匹配整行
+# # 开头为注释，空行忽略。
+#
+# 这些规则只针对「与签到业务无关的运行时过程输出」，目的是让看板上的日志
+# 直接能看到签到结果。换掉浏览器实现或基础镜像后，改这个文件即可，不必改代码。
+#
+# 文件缺失或全部解析失败时，代码会退回内置默认规则并打印一行提示，
+# 不会因为找不到规则就变成「什么都不过滤」或「什么都过滤掉」。
+
+# ===== Chrome 解压（首次运行会下载并解压浏览器）=====
+[INFO]   inflating:
+[INFO]  extracting:
+[INFO]    creating:
+[INFO] + 
+
+# ===== 依赖安装（镜像缺依赖时 apt 的报错）=====
+has no installation candidate
+Unable to locate package
+is only available from another source
+This may mean that the package is missing
+
+# ===== 外链跳转提示：看板上只是一行无关上下文 =====
+Follow all redirects
+Redirecting to
+
+# ===== 下载进度条 =====
+# 形如「 42  176M   42 75.2M    0     0   461k      0  0:06:32」
+regex:^\d+\s+\d+(\.\d+)?[KMG]?\s+\d+\s+\d+(\.\d+)?[KMG]?\s+\d+\s+\d+.*
+# 带时间戳前缀的进度条
+regex:^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ \[INFO\]\s+\d+\s+\d+[KMG]?.*
