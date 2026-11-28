@@ -156,10 +156,12 @@ public class NotificationSender {
             return;
         }
         JSONObject body = createPushPlusBody(sections, title);
-        HttpResponse execute = HttpRequest.post("http://www.pushplus.plus/send")
-                .header("Content-Type","application/json")
-                .body(body.toString()).execute();
-        System.out.println("[通知] PushPlus 响应（HTTP " + execute.getStatus() + "）：" + execute.body());
+        // try-with-resources：响应持有底层连接，读完即关，避免每发一次通知泄漏一个 socket。
+        try (HttpResponse response = HttpRequest.post("http://www.pushplus.plus/send")
+                .header("Content-Type", "application/json")
+                .body(body.toString()).execute()) {
+            System.out.println("[通知] PushPlus 响应（HTTP " + response.getStatus() + "）：" + response.body());
+        }
     }
 
     /**
@@ -194,10 +196,12 @@ public class NotificationSender {
         String message = MessageRenderer.toMarkdown(sections);
 //        System.out.println(message);
         body.set("desp", message);
-        HttpResponse execute = HttpRequest.post(url)
-                .header("Content-Type","application/json")
-                .body(body.toString()).execute();
-        System.out.println("[通知] Server酱响应（HTTP " + execute.getStatus() + "）：" + execute.body());
+        try (HttpResponse response = HttpRequest.post(url)
+                .header("Content-Type", "application/json")
+                .body(body.toString()).execute()) {
+            // 响应正文原样打印：这里的 url 含 token，但只打响应体不打 url。
+            System.out.println("[通知] Server酱响应（HTTP " + response.getStatus() + "）：" + response.body());
+        }
     }
 
     /**

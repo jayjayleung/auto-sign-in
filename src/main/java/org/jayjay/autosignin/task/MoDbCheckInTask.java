@@ -135,30 +135,32 @@ public class MoDbCheckInTask extends CheckInTask {
         JSONObject bodyJson = JSONUtil.createObj();
         bodyJson.set("phoneNum", username);
         bodyJson.set("password", password);
-        HttpResponse loginRes = loginWithRetry(bodyJson);
-        if (!loginRes.isOk()) {
-            System.err.println("[墨天轮] 登录失败，HTTP " + loginRes.getStatus());
-            return null;
-        }
-        JSONObject loginBody = toJSON(loginRes.body());
-        if (loginBody == null || !Boolean.TRUE.equals(loginBody.getBool("success"))) {
-            System.err.println("[墨天轮] 登录失败：" + (loginBody == null ? "响应不是 JSON"
-                    : loginBody.getStr("operateMessage")));
-            return null;
-        }
-        System.out.println("[墨天轮] 登录结果：" + loginBody.getStr("operateMessage"));
+        // try-with-resources 包住整段：中间有多处 return，离开块时自动关闭响应。
+        try (HttpResponse loginRes = loginWithRetry(bodyJson)) {
+            if (!loginRes.isOk()) {
+                System.err.println("[墨天轮] 登录失败，HTTP " + loginRes.getStatus());
+                return null;
+            }
+            JSONObject loginBody = toJSON(loginRes.body());
+            if (loginBody == null || !Boolean.TRUE.equals(loginBody.getBool("success"))) {
+                System.err.println("[墨天轮] 登录失败：" + (loginBody == null ? "响应不是 JSON"
+                        : loginBody.getStr("operateMessage")));
+                return null;
+            }
+            System.out.println("[墨天轮] 登录结果：" + loginBody.getStr("operateMessage"));
 
-        String token = loginRes.header("Authorization");
-        if (StrUtil.isBlank(token)) {
-            System.err.println("[墨天轮] 登录响应缺少 Authorization");
-            return null;
+            String token = loginRes.header("Authorization");
+            if (StrUtil.isBlank(token)) {
+                System.err.println("[墨天轮] 登录响应缺少 Authorization");
+                return null;
+            }
+            saveSession(username, token);
+            JSONObject profile = readProfile(token);
+            if (profile == null) {
+                System.err.println("[墨天轮] 登录后仍读不到用户信息");
+            }
+            return profile;
         }
-        saveSession(username, token);
-        JSONObject profile = readProfile(token);
-        if (profile == null) {
-            System.err.println("[墨天轮] 登录后仍读不到用户信息");
-        }
-        return profile;
     }
 
     /** 通知里把账号和墨值放在签到结果之前，和其余站点保持一致。 */
@@ -186,28 +188,30 @@ public class MoDbCheckInTask extends CheckInTask {
             return;
         }
         System.out.println("[墨天轮] 开始签到");
-        HttpResponse checkInRes = HttpRequest.post(checkInUrl)
+        // try-with-resources 包住整段：中间有多处 return，离开块时自动关闭响应。
+        try (HttpResponse checkInRes = HttpRequest.post(checkInUrl)
                 .disableCookie()
                 .headerMap(userHeaders(currentToken), true)
                 .body("{\"reqKey\":\"" + reqKey + "\"}")
-                .execute();
-        String body = checkInRes.body();
-        JSONObject checkInBody = toJSON(body);
-        if (checkInRes.getStatus() == 401) {
-            addMessage(expiredBlock());
-            return;
+                .execute()) {
+            String body = checkInRes.body();
+            JSONObject checkInBody = toJSON(body);
+            if (checkInRes.getStatus() == 401) {
+                addMessage(expiredBlock());
+                return;
+            }
+            if (!checkInRes.isOk()) {
+                System.err.println("[墨天轮] 签到失败，HTTP " + checkInRes.getStatus());
+                addMessage("签到结果：", "签到失败，HTTP " + checkInRes.getStatus());
+                return;
+            }
+            String str = checkInBody == null ? null : checkInBody.getStr("operateMessage");
+            if (StrUtil.isBlank(str)) {
+                throw new IllegalStateException("签到响应缺少 operateMessage");
+            }
+            System.out.println("[墨天轮] 签到结果：" + str);
+            addMessage("签到结果：", str);
         }
-        if (!checkInRes.isOk()) {
-            System.err.println("[墨天轮] 签到失败，HTTP " + checkInRes.getStatus());
-            addMessage("签到结果：", "签到失败，HTTP " + checkInRes.getStatus());
-            return;
-        }
-        String str = checkInBody == null ? null : checkInBody.getStr("operateMessage");
-        if (StrUtil.isBlank(str)) {
-            throw new IllegalStateException("签到响应缺少 operateMessage");
-        }
-        System.out.println("[墨天轮] 签到结果：" + str);
-        addMessage("签到结果：", str);
     }
 
     /**
@@ -235,20 +239,22 @@ public class MoDbCheckInTask extends CheckInTask {
         if (StrUtil.isBlank(token)) {
             return null;
         }
-        HttpResponse res = HttpRequest.get(userUrl)
+        // try-with-resources：读完即关，避免每次请求泄漏一个连接。
+        try (HttpResponse res = HttpRequest.get(userUrl)
                 .disableCookie()
                 .headerMap(userHeaders(token), true)
-                .execute();
-        if (!res.isOk()) {
-            return null;
+                .execute()) {
+            if (!res.isOk()) {
+                return null;
+            }
+            JSONObject body = toJSON(res.body());
+            Integer userId = body == null ? null : body.getInt("userId");
+            if (userId == null || userId <= 0) {
+                return null;
+            }
+            currentToken = token;
+            return body;
         }
-        JSONObject body = toJSON(res.body());
-        Integer userId = body == null ? null : body.getInt("userId");
-        if (userId == null || userId <= 0) {
-            return null;
-        }
-        currentToken = token;
-        return body;
     }
 
     private Path sessionFile(String username) {
@@ -363,24 +369,26 @@ public class MoDbCheckInTask extends CheckInTask {
     // ==================== 请求 ====================
 
     private String requestKey() {
-        HttpResponse clockRes = HttpRequest.get(clockUrl)
+        // try-with-resources：读完即关。
+        try (HttpResponse clockRes = HttpRequest.get(clockUrl)
                 .disableCookie()
                 .headerMap(userHeaders(currentToken), true)
-                .execute();
-        if (!clockRes.isOk()) {
-            System.out.println("[墨天轮] 读取加密时间戳失败，HTTP " + clockRes.getStatus());
-            return "";
-        }
-        JSONObject body = toJSON(clockRes.body());
-        Object callback = body == null ? null : body.get("operateCallBackObj");
-        if (callback == null) {
-            return "";
-        }
-        try {
-            return encryptRequestKey(String.valueOf(callback));
-        } catch (Exception e) {
-            System.out.println("[墨天轮] 加密时间戳失败：" + StrUtil.maxLength(e.getMessage(), 100));
-            return "";
+                .execute()) {
+            if (!clockRes.isOk()) {
+                System.out.println("[墨天轮] 读取加密时间戳失败，HTTP " + clockRes.getStatus());
+                return "";
+            }
+            JSONObject body = toJSON(clockRes.body());
+            Object callback = body == null ? null : body.get("operateCallBackObj");
+            if (callback == null) {
+                return "";
+            }
+            try {
+                return encryptRequestKey(String.valueOf(callback));
+            } catch (Exception e) {
+                System.out.println("[墨天轮] 加密时间戳失败：" + StrUtil.maxLength(e.getMessage(), 100));
+                return "";
+            }
         }
     }
 

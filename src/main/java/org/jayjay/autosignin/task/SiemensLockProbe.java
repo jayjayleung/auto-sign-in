@@ -95,14 +95,14 @@ public final class SiemensLockProbe {
 
     /** 发一次只读请求；跟随重定向关掉，302 本身就是「会话失效」的判断依据。 */
     private static Response request(String cookie) {
-        try {
-            HttpResponse response = HttpRequest.get(PROBE_URL)
-                    // cookie("") 关掉 Hutool 的全局 Cookie，避免带上别的站点会话
-                    .cookie(cookie)
-                    .header("User-Agent", CheckInTask.userAgent)
-                    .setFollowRedirects(false)
-                    .timeout(TIMEOUT_MILLIS)
-                    .execute();
+        try (HttpResponse response = HttpRequest.get(PROBE_URL)
+                // cookie("") 关掉 Hutool 的全局 Cookie，避免带上别的站点会话
+                .cookie(cookie)
+                .header("User-Agent", CheckInTask.userAgent)
+                .setFollowRedirects(false)
+                .timeout(TIMEOUT_MILLIS)
+                .execute()) {
+            // 先读完再关：HttpResponse 持有底层连接，不关会泄漏 socket。
             return new Response(response.getStatus(), StrUtil.nullToEmpty(response.body()),
                     StrUtil.nullToEmpty(response.header("Location")));
         } catch (Exception e) {

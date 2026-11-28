@@ -159,19 +159,21 @@ public class YunqiaoCheckInTask extends CheckInTask {
         String sessionUrl = pointsPageUrl
                 + "?user_id=" + URLEncoder.encode(loginSession.userId, "UTF-8")
                 + "&token=" + URLEncoder.encode(loginSession.accessToken, "UTF-8");
-        HttpResponse response = HttpRequest.get(sessionUrl)
+        // try-with-resources：响应持有底层连接，读完即关。
+        try (HttpResponse response = HttpRequest.get(sessionUrl)
                 .headerMap(pointsPageHeaders(), true)
                 .disableCookie()
                 .timeout(REQUEST_TIMEOUT)
-                .execute();
-        if (response.getStatus() < 200 || response.getStatus() >= 400) {
-            throw new IllegalStateException("建立积分会话失败，HTTP " + response.getStatus());
+                .execute()) {
+            if (response.getStatus() < 200 || response.getStatus() >= 400) {
+                throw new IllegalStateException("建立积分会话失败，HTTP " + response.getStatus());
+            }
+            List<HttpCookie> cookies = responseCookies(response);
+            if (CollUtil.isEmpty(cookies)) {
+                throw new IllegalStateException("建立积分会话失败，未获取会话 Cookie");
+            }
+            return cookies;
         }
-        List<HttpCookie> cookies = responseCookies(response);
-        if (CollUtil.isEmpty(cookies)) {
-            throw new IllegalStateException("建立积分会话失败，未获取会话 Cookie");
-        }
-        return cookies;
     }
 
     /**

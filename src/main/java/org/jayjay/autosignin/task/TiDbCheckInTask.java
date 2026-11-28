@@ -150,28 +150,30 @@ public class TiDbCheckInTask extends CheckInTask {
             }
         }
         System.out.println("[TiDB] 开始签到");
-        HttpResponse checkInRes = HttpRequest.post(checkInUrl)
+        // try-with-resources 包住整段：中间有 return，离开块时自动关闭响应。
+        try (HttpResponse checkInRes = HttpRequest.post(checkInUrl)
                 .disableCookie()
                 .cookie(cookies)
                 .headerMap(checkInHeaders, true)
-                .execute();
-        JSONObject checkInBody = toJSON(checkInRes.body());
-        String detail = checkInBody == null ? "" : checkInBody.getStr("detail");
-        System.out.println("[TiDB] 签到结果：" + checkInRes.getStatus() + " " + detail);
-        if (isSessionExpired(checkInRes.getStatus(), detail)) {
-            addMessage(buildSessionExpiredBlock());
-            System.out.println("[TiDB] 签到任务结束");
-            return;
-        }
-        addMessage("签到结果：", detail);
-        JSONObject data = checkInBody == null ? null : checkInBody.getJSONObject("data");
-        if (data != null && data.containsKey("points")) {
-            MessageLine points = new MessageLine()
-                    .append("本次获得 ", data.getStr("points"), " 积分");
-            if (data.containsKey("tomorrow_points")) {
-                points.append("，明日签到可获得 ", data.getStr("tomorrow_points"), " 积分");
+                .execute()) {
+            JSONObject checkInBody = toJSON(checkInRes.body());
+            String detail = checkInBody == null ? "" : checkInBody.getStr("detail");
+            System.out.println("[TiDB] 签到结果：" + checkInRes.getStatus() + " " + detail);
+            if (isSessionExpired(checkInRes.getStatus(), detail)) {
+                addMessage(buildSessionExpiredBlock());
+                System.out.println("[TiDB] 签到任务结束");
+                return;
             }
-            addMessage(points);
+            addMessage("签到结果：", detail);
+            JSONObject data = checkInBody == null ? null : checkInBody.getJSONObject("data");
+            if (data != null && data.containsKey("points")) {
+                MessageLine points = new MessageLine()
+                        .append("本次获得 ", data.getStr("points"), " 积分");
+                if (data.containsKey("tomorrow_points")) {
+                    points.append("，明日签到可获得 ", data.getStr("tomorrow_points"), " 积分");
+                }
+                addMessage(points);
+            }
         }
         System.out.println("[TiDB] 签到任务结束");
     }

@@ -92,9 +92,13 @@ final class SiemensHttp {
         if (contentType != null) {
             request.contentType(contentType);
         }
-        HttpResponse response = request.execute();
-        cookies.store(url, response);
-        return new HttpResult(response.getStatus(), response.body(), response.header("Location"));
+        // try-with-resources：HttpResponse 持有底层连接，Hutool 默认不复用连接池，
+        // 不关就是每次请求泄漏一个 socket。这里读完状态/正文/Location 后立即关闭，
+        // HttpResult 里保存的是已读出的值，关闭不影响使用。
+        try (HttpResponse response = request.execute()) {
+            cookies.store(url, response);
+            return new HttpResult(response.getStatus(), response.body(), response.header("Location"));
+        }
     }
 
     /** 一次请求的结果。 */

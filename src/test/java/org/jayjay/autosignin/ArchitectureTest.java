@@ -198,6 +198,39 @@ public class ArchitectureTest {
     }
 
     /**
+     * HTTP 响应必须用 try-with-resources 关闭。
+     * <p>
+     * {@code HttpResponse} 持有底层连接，Hutool 默认不复用连接池，不关就是每次请求
+     * 泄漏一个 socket。改造前 18 处赋值里有 10 处没关——短期看不出问题，
+     * 但这是一类只会越积越多、且很难归因的缺陷。
+     */
+    @Test
+    public void Http响应必须关闭() throws Exception {
+        List<String> offenders = new ArrayList<String>();
+        for (Path file : javaFiles(sourceRoot())) {
+            String relative = sourceRoot().relativize(file).toString().replace('\\', '/');
+            String source = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            for (String line : source.split("\n")) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("*") || trimmed.startsWith("//")) {
+                    continue;
+                }
+                // 只有「声明式赋值且没有 try(」才算违规；try (HttpResponse x = ...) 是正确写法。
+                if (trimmed.startsWith("HttpResponse ") && trimmed.contains("=")
+                        && !trimmed.startsWith("try")
+                        && !source.contains("try (HttpResponse " + trimmed.split("\\s+")[1])) {
+                    offenders.add(relative + " → " + trimmed);
+                    break;
+                }
+            }
+        }
+        if (!offenders.isEmpty()) {
+            fail("HTTP 响应必须放进 try-with-resources 关闭：\n  "
+                    + String.join("\n  ", offenders));
+        }
+    }
+
+    /**
      * AI 接口调用只允许出现在 {@code util.AiClient}。
      * <p>
      * 改造前三处各拼一份 {@code /chat/completions}：AiClient、ContentBank、
