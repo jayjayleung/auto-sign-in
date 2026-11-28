@@ -132,16 +132,22 @@ public abstract class CheckInTask {
     }
 
     /**
-     * 返回当前任务可发送的通知分组；未启用的任务返回空分组并跳过通知。
+     * 返回当前任务可发送的通知分组；未启用的任务不参与通知，但标题与结果状态仍保留。
+     * <p>
+     * 保留标题与状态是有意的：它们会被入口层拿去写站点快照，
+     * 如果这里丢掉，「按配置关闭」就会在页面上显示成「正常完成」或空白。
+     * 通知侧只看 {@link NotificationSection#hasContent()}，空消息块不会发出去。
      */
     public NotificationSection getNotificationSection() {
-        if (!enabled) {
+        NotificationSection section = buildNotificationSection();
+        if (section == null) {
             return new NotificationSection();
         }
-        NotificationSection section = buildNotificationSection();
         // 结果状态以任务声明的为准：子类可能重写标题，但不该忘记带上状态。
-        if (section != null) {
-            section.setResult(result);
+        section.setResult(result);
+        if (!enabled) {
+            // 未启用时清空消息块：页面要看标题与状态，通知不该发内容。
+            section.setBlocks(new ArrayList<MessageBlock>());
         }
         return section;
     }

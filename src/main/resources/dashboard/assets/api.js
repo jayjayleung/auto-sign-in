@@ -1,6 +1,5 @@
 // 接口封装。统一处理 401（跳登录页）和错误信息。
 // 所有请求都是 GET：看板只读，没有写操作。
-
 let onUnauthorized = () => {};
 
 /** 注册未登录时的回调，由 app 注入。 */
@@ -43,8 +42,7 @@ export const api = {
     },
     run: (instance, file) =>
         request(`/api/runs/${encodeURIComponent(instance)}/${encodeURIComponent(file)}`),
-    config: () => request('/api/config'),
-    pipeline: () => request('/api/pipeline')
+    config: () => request('/api/config')
 };
 
 /** 登录；成功后由调用方重新渲染。 */

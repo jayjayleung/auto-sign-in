@@ -39,4 +39,20 @@ public interface SiteModule {
     default List<OptionSpec> options() {
         return Collections.emptyList();
     }
+
+    /**
+     * 运行结束后把本站点的健康状态写成快照，供看板读取。
+     * <p>
+     * 只有站点自己知道自己的状态文件叫什么、字段什么意思，所以这一步放在站点侧；
+     * 看板只认 {@code SiteStatus} 契约，不认任何一个站点的文件名。
+     * <p>
+     * 默认不实现：新增站点可以先不提供状态，看板会显示「状态不可读」而不是报错。
+     *
+     * @param stateDir  本实例的状态目录
+     * @param sharedDir 多实例共享目录；不存在时传 null
+     * @param result    本次运行的结果状态，供快照判定 overall level
+     */
+    default void publishStatus(java.nio.file.Path stateDir, java.nio.file.Path sharedDir,
+                               org.jayjay.autosignin.entity.SiteResult result) {
+    }
 }

@@ -3,9 +3,11 @@ package org.jayjay.autosignin.dashboard;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
+import org.jayjay.autosignin.config.OptionSpec;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -16,51 +18,24 @@ import java.util.Map;
  * <p>
  * 硬约束：任何配置值都不进入返回值。{@code .env} 里是账号密码、
  * 会话令牌等价于 Cookie，看板只回答「配没配」这个问题。
+ * <p>
+ * 配置键与默认值由站点自己声明的 {@link OptionSpec} 提供，这里只做聚合与计数。
+ * 以前这里有一份手抄的键名表与默认值表，注释写着「必须和任务里的判断一致」——
+ * 那是靠人工同步的语义副本，现在没有了。
  */
 final class ConfigMatrix {
 
-    /** 站点或渠道 → 需要的键。只用来算「配了几项」，键名本身不是秘密。 */
-    private static final Map<String, String[]> GROUPS = new LinkedHashMap<String, String[]>();
-
-    static {
-        GROUPS.put("墨天轮", new String[]{"MODB_USERNAME", "MODB_PASSWORD"});
-        GROUPS.put("TiDB", new String[]{"TIDB_USERNAME", "TIDB_PASSWORD", "TIDB_COOKIE"});
-        GROUPS.put("永洪", new String[]{"YH_USERNAME", "YH_PASSWORD"});
-        GROUPS.put("云桥", new String[]{"YUNQIAO_USERNAME", "YUNQIAO_PASSWORD",
-                "YUNQIAO_USERNAME_1", "YUNQIAO_PASSWORD_1", "YUNQIAO_USERNAME_2", "YUNQIAO_PASSWORD_2"});
-        GROUPS.put("观猹", new String[]{"WATCHA_USERNAME", "WATCHA_PASSWORD"});
-        GROUPS.put("西门子", new String[]{"SIEMENS_USERNAME", "SIEMENS_PASSWORD"});
-        GROUPS.put("文案接口", new String[]{"AI_BASE_URL", "AI_API_KEY", "AI_MODEL"});
-        GROUPS.put("邮件", new String[]{"EMAIL_USERNAME", "EMAIL_PASSWORD", "EMAIL_TO"});
-        GROUPS.put("PushPlus", new String[]{"PUSH_PLUS_TOKEN"});
-        GROUPS.put("Server酱", new String[]{"SERVER_CHAN_TOKEN"});
-    }
-
-    /** 影响行为的重要开关，页面单独展示开/关。 */
-    private static final String[] SWITCH_KEYS = {"SIEMENS_ENABLED", "SIEMENS_DAILY_TASKS", "SIEMENS_STORY_POST",
-            "WATCHA_PUBLISH_REVIEW", "WATCHA_PUBLISH_POST", "WATCHA_BROWSER", "WATCHA_AUTO_REVIEW"};
-
-    /**
-     * 各开关留空时的实际默认值，必须和任务里的判断一致，
-     * 否则页面会把「默认开启」误报成「关闭」。
-     */
-    private static final Map<String, Boolean> SWITCH_DEFAULTS = new LinkedHashMap<String, Boolean>();
-
-    static {
-        SWITCH_DEFAULTS.put("SIEMENS_ENABLED", Boolean.TRUE);
-        // 真实站点上 dailyTasksByDefault=true，只有本地/测试入口才默认关闭。
-        SWITCH_DEFAULTS.put("SIEMENS_DAILY_TASKS", Boolean.TRUE);
-        SWITCH_DEFAULTS.put("SIEMENS_STORY_POST", Boolean.TRUE);
-        SWITCH_DEFAULTS.put("WATCHA_PUBLISH_REVIEW", Boolean.FALSE);
-        SWITCH_DEFAULTS.put("WATCHA_PUBLISH_POST", Boolean.FALSE);
-        SWITCH_DEFAULTS.put("WATCHA_BROWSER", Boolean.FALSE);
-        SWITCH_DEFAULTS.put("WATCHA_AUTO_REVIEW", Boolean.TRUE);
-    }
-
     private final Path configDir;
+    private final List<OptionSpec> specs;
 
     ConfigMatrix(Path configDir) {
+        this(configDir, Collections.<OptionSpec>emptyList());
+    }
+
+    /** 由调用方传入站点声明的配置项；为空时配置页只有「未配置」的实例列。 */
+    ConfigMatrix(Path configDir, List<OptionSpec> specs) {
         this.configDir = configDir;
+        this.specs = specs == null ? Collections.<OptionSpec>emptyList() : specs;
     }
 
     /** 单个实例的配置概况。 */
@@ -70,23 +45,26 @@ final class ConfigMatrix {
         Map<String, String> values = envFile == null
                 ? Collections.<String, String>emptyMap() : parseEnv(envFile);
         json.set("found", envFile != null && Files.isRegularFile(envFile));
+
         JSONArray groups = new JSONArray();
-        for (Map.Entry<String, String[]> entry : GROUPS.entrySet()) {
+        JSONArray switches = new JSONArray();
+        for (Map.Entry<String, List<OptionSpec>> entry : byGroup().entrySet()) {
             int present = 0;
-            for (String key : entry.getValue()) {
-                if (StrUtil.isNotBlank(values.get(key))) {
+            for (OptionSpec spec : entry.getValue()) {
+                if (StrUtil.isNotBlank(values.get(spec.key()))) {
                     present++;
                 }
             }
             groups.add(new JSONObject().set("name", entry.getKey())
-                    .set("present", present).set("total", entry.getValue().length));
+                    .set("present", present).set("total", entry.getValue().size()));
+        }
+        for (OptionSpec spec : specs) {
+            if (spec.isSwitch()) {
+                switches.add(new JSONObject().set("key", spec.key())
+                        .set("value", spec.switchText(values.get(spec.key()))));
+            }
         }
         json.set("groups", groups);
-        JSONArray switches = new JSONArray();
-        for (String key : SWITCH_KEYS) {
-            switches.add(new JSONObject().set("key", key)
-                    .set("value", switchText(key, StrUtil.trimToEmpty(values.get(key)))));
-        }
         json.set("switches", switches);
         return json;
     }
@@ -97,9 +75,10 @@ final class ConfigMatrix {
      */
     JSONObject compare(List<String> instances) {
         JSONObject json = new JSONObject();
+        List<String> names = instances == null ? new ArrayList<String>() : instances;
         JSONArray columns = new JSONArray();
         Map<String, JSONObject> byInstance = new LinkedHashMap<String, JSONObject>();
-        for (String instance : instances) {
+        for (String instance : names) {
             JSONObject config = of(instance);
             byInstance.put(instance, config);
             columns.add(new JSONObject().set("name", instance).set("found", config.getBool("found")));
@@ -107,15 +86,14 @@ final class ConfigMatrix {
         json.set("instances", columns);
 
         JSONArray groupRows = new JSONArray();
-        for (Map.Entry<String, String[]> entry : GROUPS.entrySet()) {
+        for (Map.Entry<String, List<OptionSpec>> entry : byGroup().entrySet()) {
             JSONObject row = new JSONObject().set("name", entry.getKey());
             JSONArray cells = new JSONArray();
-            for (String instance : instances) {
-                JSONObject config = byInstance.get(instance);
-                JSONObject match = findByName(config.getJSONArray("groups"), entry.getKey());
+            for (String instance : names) {
+                JSONObject match = findByName(byInstance.get(instance).getJSONArray("groups"), entry.getKey());
                 cells.add(new JSONObject()
                         .set("present", match == null ? 0 : match.getInt("present", 0))
-                        .set("total", entry.getValue().length));
+                        .set("total", entry.getValue().size()));
             }
             row.set("cells", cells);
             groupRows.add(row);
@@ -123,11 +101,14 @@ final class ConfigMatrix {
         json.set("groups", groupRows);
 
         JSONArray switchRows = new JSONArray();
-        for (String key : SWITCH_KEYS) {
-            JSONObject row = new JSONObject().set("key", key);
+        for (OptionSpec spec : specs) {
+            if (!spec.isSwitch()) {
+                continue;
+            }
+            JSONObject row = new JSONObject().set("key", spec.key());
             JSONArray cells = new JSONArray();
-            for (String instance : instances) {
-                JSONObject match = findByKey(byInstance.get(instance).getJSONArray("switches"), key);
+            for (String instance : names) {
+                JSONObject match = findByKey(byInstance.get(instance).getJSONArray("switches"), spec.key());
                 cells.add(new JSONObject().set("value", match == null ? "" : match.getStr("value")));
             }
             row.set("cells", cells);
@@ -137,26 +118,31 @@ final class ConfigMatrix {
         return json;
     }
 
+    /** 按声明顺序分组，保持页面顺序稳定。 */
+    private Map<String, List<OptionSpec>> byGroup() {
+        Map<String, List<OptionSpec>> groups = new LinkedHashMap<String, List<OptionSpec>>();
+        for (OptionSpec spec : specs) {
+            String group = StrUtil.blankToDefault(spec.group(), "其他");
+            List<OptionSpec> items = groups.get(group);
+            if (items == null) {
+                items = new ArrayList<OptionSpec>();
+                groups.put(group, items);
+            }
+            items.add(spec);
+        }
+        return groups;
+    }
+
     private Path envFile(String instance) {
         if (configDir == null) {
             return null;
         }
         // 主实例用 .env，其余实例用 .env.<后缀>，和工作区的挂载一一对应。
+        // 这是目录命名约定，程序无法从文件内容推导，是看板里唯一保留的部署知识。
         if ("auto-sign-in".equals(instance)) {
             return configDir.resolve(".env");
         }
         return configDir.resolve(".env." + instance.replace("auto-sign-in-", ""));
-    }
-
-    /** 空值代表用默认值，展示时写明实际是开还是关，避免误读。 */
-    static String switchText(String key, String raw) {
-        if (StrUtil.isBlank(raw)) {
-            Boolean defaultValue = SWITCH_DEFAULTS.get(key);
-            return "默认(" + (Boolean.TRUE.equals(defaultValue) ? "开" : "关") + ")";
-        }
-        String text = raw.trim();
-        boolean on = !"false".equalsIgnoreCase(text) && !"0".equals(text);
-        return on ? "开" : "关";
     }
 
     private static JSONObject findByName(JSONArray array, String name) {

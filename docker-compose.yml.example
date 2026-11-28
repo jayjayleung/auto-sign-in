@@ -51,7 +51,7 @@ services:
 #    profiles: ["dashboard"]
 #    build: .
 #    container_name: auto-sign-in-dashboard
-#    entrypoint: ["java", "-cp", "/app/app.jar", "org.jayjay.autosignin.dashboard.DashboardServer"]
+#    entrypoint: ["java", "-cp", "/app/app.jar", "org.jayjay.autosignin.DashboardApplication"]
 #    env_file:
 #      - path: .env.dashboard
 #        required: false

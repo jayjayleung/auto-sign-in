@@ -1,6 +1,8 @@
 package org.jayjay.autosignin.site;
 
 import org.jayjay.autosignin.config.OptionSpec;
+import org.jayjay.autosignin.entity.SiteResult;
+import org.jayjay.autosignin.state.StatusWriter;
 import org.jayjay.autosignin.task.CheckInTask;
 import org.jayjay.autosignin.task.MoDbCheckInTask;
 import org.jayjay.autosignin.task.TiDbCheckInTask;
@@ -8,6 +10,7 @@ import org.jayjay.autosignin.task.WatchaCheckInTask;
 import org.jayjay.autosignin.task.YongHoneCheckInTask;
 import org.jayjay.autosignin.task.YunqiaoCheckInTask;
 
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 
@@ -56,6 +59,11 @@ public final class SiteModules {
                     OptionSpec.secret("MODB_USERNAME", "墨天轮", "账号"),
                     OptionSpec.secret("MODB_PASSWORD", "墨天轮", "密码"));
         }
+
+        @Override
+        public void publishStatus(Path stateDir, Path sharedDir, SiteResult result) {
+            SimpleStatus.publish(stateDir, id(), title(), result);
+        }
     }
 
     /** TiDB 社区。用户名密码与 Cookie 二选一，由 TIDB_LOGIN_MODE 决定。 */
@@ -83,6 +91,11 @@ public final class SiteModules {
                     OptionSpec.secret("TIDB_PASSWORD", "TiDB", "密码"),
                     OptionSpec.secret("TIDB_COOKIE", "TiDB", "Cookie"));
         }
+
+        @Override
+        public void publishStatus(Path stateDir, Path sharedDir, SiteResult result) {
+            SimpleStatus.publish(stateDir, id(), title(), result);
+        }
     }
 
     /** 永洪社区。 */
@@ -107,6 +120,11 @@ public final class SiteModules {
             return Arrays.asList(
                     OptionSpec.secret("YH_USERNAME", "永洪", "账号"),
                     OptionSpec.secret("YH_PASSWORD", "永洪", "密码"));
+        }
+
+        @Override
+        public void publishStatus(Path stateDir, Path sharedDir, SiteResult result) {
+            SimpleStatus.publish(stateDir, id(), title(), result);
         }
     }
 
@@ -137,6 +155,11 @@ public final class SiteModules {
                     OptionSpec.secret("YUNQIAO_USERNAME_2", "云桥", "账号 2"),
                     OptionSpec.secret("YUNQIAO_PASSWORD_2", "云桥", "密码 2"));
         }
+
+        @Override
+        public void publishStatus(Path stateDir, Path sharedDir, SiteResult result) {
+            SimpleStatus.publish(stateDir, id(), title(), result);
+        }
     }
 
     /** 观猹任务中心。写操作默认全关，开启需要文案接口。 */
@@ -166,6 +189,11 @@ public final class SiteModules {
                     OptionSpec.switchSpec("WATCHA_PUBLISH_POST", "观猹", false),
                     OptionSpec.switchSpec("WATCHA_BROWSER", "观猹", false));
         }
+
+        @Override
+        public void publishStatus(Path stateDir, Path sharedDir, SiteResult result) {
+            StatusWriter.write(stateDir, WatchaStatus.build(stateDir, result));
+        }
     }
 
     /** 西门子工业支持中心。 */
@@ -193,6 +221,11 @@ public final class SiteModules {
                     OptionSpec.switchSpec("SIEMENS_ENABLED", "西门子", true),
                     OptionSpec.switchSpec("SIEMENS_DAILY_TASKS", "西门子", true),
                     OptionSpec.switchSpec("SIEMENS_STORY_POST", "西门子", true));
+        }
+
+        @Override
+        public void publishStatus(Path stateDir, Path sharedDir, SiteResult result) {
+            StatusWriter.write(stateDir, SiemensStatus.build(stateDir, sharedDir, result));
         }
     }
 }

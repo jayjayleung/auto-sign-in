@@ -12,14 +12,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -31,13 +27,17 @@ import java.util.concurrent.Executors;
  * <p>
  * 全部接口只读；用 JDK 自带的 {@link HttpServer}，不引入 Web 框架。
  * 口令只从环境变量读取，未配置时拒绝启动，不会裸奔。
+ * <p>
+ * 这个类不认识任何站点：实例数据来自 {@link DashboardState}，
+ * 而后者只读 {@code state/status/<site>.json} 快照。启动装配在
+ * {@code DashboardApplication}，容器入口指向那里。
  */
 public final class DashboardServer {
 
-    static final String USER_KEY = "DASHBOARD_USER";
-    static final String PASSWORD_KEY = "DASHBOARD_PASSWORD";
-    static final String PORT_KEY = "DASHBOARD_PORT";
-    static final String BIND_KEY = "DASHBOARD_BIND";
+    public static final String USER_KEY = "DASHBOARD_USER";
+    public static final String PASSWORD_KEY = "DASHBOARD_PASSWORD";
+    public static final String PORT_KEY = "DASHBOARD_PORT";
+    public static final String BIND_KEY = "DASHBOARD_BIND";
 
     /** 会话有效期，过期要重新登录。 */
     private static final Duration SESSION_TTL = Duration.ofHours(12);
@@ -58,39 +58,12 @@ public final class DashboardServer {
     private final String user;
     private final String password;
 
-    DashboardServer(DashboardState state, String user, String password) {
+    public DashboardServer(DashboardState state, String user, String password) {
         this.state = state;
         this.user = StrUtil.trimToEmpty(user);
         this.password = StrUtil.nullToEmpty(password);
         this.pageBytes = loadResource("/dashboard/index.html");
         registerApi();
-    }
-
-    public static void main(String[] args) throws IOException {
-        String user = System.getenv(USER_KEY);
-        String password = System.getenv(PASSWORD_KEY);
-        int port = intValue(System.getenv(PORT_KEY), 8090);
-        String bind = StrUtil.blankToDefault(StrUtil.trimToEmpty(System.getenv(BIND_KEY)), "0.0.0.0");
-        if (StrUtil.isBlank(user) || StrUtil.isBlank(password)) {
-            // 没配口令时不能裸奔，也不能直接退出——容器配了 restart: always 会变成无限重启，
-            // 反复重启反而比停着更难排查。这里起一个只给提示的服务，所有接口一律 503。
-            System.out.println("[看板] 未配置 " + USER_KEY + " / " + PASSWORD_KEY
-                    + "，仅提供配置提示页，接口一律拒绝");
-            new DashboardServer(new DashboardState(null, new ArrayList<String>(), null), "", "")
-                    .startUnconfigured(bind, port);
-            return;
-        }
-        Path stateRoot = Paths.get(StrUtil.blankToDefault(System.getenv("DASHBOARD_STATE_DIR"), "/app/dashboard-state"));
-        Path configDir = Paths.get(StrUtil.blankToDefault(System.getenv("DASHBOARD_CONFIG_DIR"), "/app/dashboard-config"));
-        List<String> instances = new ArrayList<String>();
-        for (String name : StrUtil.blankToDefault(System.getenv("DASHBOARD_INSTANCES"),
-                "auto-sign-in,auto-sign-in-fanfan,auto-sign-in-no1").split(",")) {
-            if (StrUtil.isNotBlank(name)) {
-                instances.add(name.trim());
-            }
-        }
-        new DashboardServer(new DashboardState(stateRoot, instances, configDir), user, password)
-                .start(bind, port);
     }
 
     /** 注册所有 API 路由。 */    private void registerApi() {
@@ -116,8 +89,9 @@ public final class DashboardServer {
             return run == null ? Routes.Reply.error(404, "运行记录不存在") : Routes.Reply.json(run);
         });
         routes.get("/api/config", request -> Routes.Reply.json(state.configComparison()));
-        routes.get("/api/pipeline", request -> Routes.Reply.json(state.pipeline()));
     }
+
+
 
     /** 启动并打印访问地址；只看日志就能知道服务在哪。 */
     public HttpServer start(String bind, int port) throws IOException {
@@ -134,7 +108,7 @@ public final class DashboardServer {
      * 未配置口令时的降级模式：只响应配置提示页，`/health` 返回未就绪，其他一律 503。
      * 这样容器能稳定停在这里等人配置，而不是被 restart 策略反复拉起。
      */
-    HttpServer startUnconfigured(String bind, int port) throws IOException {
+    public HttpServer startUnconfigured(String bind, int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(bind, port), 0);
         server.createContext("/", exchange -> {
             try {

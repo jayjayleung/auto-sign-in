@@ -1,8 +1,11 @@
-// 概览页：今日状态、异常、风控、最近运行。
+// 概览页：整体健康度、各实例状态、需要处理的问题。
+//
+// 不认识任何具体站点：所有站点信息都来自各实例的快照汇总。
+
 import { api } from './api.js';
-import { card, duration, esc, kv, pageHeader, pill, table } from './util.js';
+import { card, duration, esc, pageHeader, pill, table } from './util.js';
 import { link } from './router.js';
-import { pipelineCard } from './views.js';
+import { levelKind, problemPills, siteSummary } from './views.js';
 
 export async function renderOverview(container) {
     const data = await api.overview();
@@ -15,40 +18,45 @@ export async function renderOverview(container) {
             ? pill(`${totals.exceptions} 个异常`, 'bad')
             : pill('无异常', 'ok');
 
-    const lockedNames = instances.filter((item) => item.siemensLocked).map((item) => item.name);
-    const lockCard = card('西门子站点锁定', `<div class="stat">${totals.siemensLocked || 0} / ${totals.instances || 0}</div>
-        <div class="sub">${(totals.siemensLocked || 0) > 0
-            ? pill(`${lockedNames.join('、')} 被拦`, 'bad')
-            : pill('未发现锁定', 'ok')}</div>
-        <div class="sub" style="margin-top:8px">锁定期间签到能过，但提问、回答、发帖、兑换都会被站点拦下</div>`);
+    // 所有实例上报的问题去重后摊平，首屏就能看到「哪里需要动手」。
+    const problems = [];
+    instances.forEach((item) => {
+        (item.problems || []).forEach((text) => {
+            if (!problems.includes(text)) {
+                problems.push(text);
+            }
+        });
+    });
+    const problemCard = card('需要处理',
+        problems.length === 0
+            ? `<div class="stat">无</div><div class="sub">${pill('所有实例正常', 'ok')}</div>`
+            : problems.map((text) => pill(text, 'warn')).join(' '));
 
     const statCards = `<div class="grid cols-3">
-        ${card('今日西门子', `<div class="stat">${totals.ranToday || 0} / ${totals.instances || 0}</div>
-            <div class="sub">${totals.ranToday === totals.instances ? '全部已执行' : '仍有实例未执行'}</div>`)}
-        ${card('今日运行记录', `<div class="stat">${totals.withTodayRecord || 0} / ${totals.instances || 0}</div>
+        ${card('今日运行', `<div class="stat">${totals.withTodayRecord || 0} / ${totals.instances || 0}</div>
             <div class="sub">${exceptionPill}</div>`)}
-        ${card('猹评风控', `<div class="stat">${totals.paused > 0 ? '已停写' : '正常'}</div>
-            <div class="sub">${totals.paused > 0
-                ? pill(`${totals.paused} 个实例停写中`, 'bad')
-                : pill('无 strikes 触顶', 'ok')}</div>`)}
-        ${lockCard}
+        ${card('健康度', `<div class="stat">${(totals.bad || 0) > 0 ? '需处理' : (totals.warn || 0) > 0 ? '有提示' : '正常'}</div>
+            <div class="sub">${(totals.bad || 0) > 0
+                ? pill(`${totals.bad} 个实例有问题`, 'bad')
+                : (totals.warn || 0) > 0
+                    ? pill(`${totals.warn} 个实例有提示`, 'warn')
+                    : pill('全部正常', 'ok')}</div>`)}
+        ${problemCard}
     </div>`;
-
 
     const rows = instances.map((item) => {
         const lastRun = item.lastRun || {};
-        const health = (item.health && item.health.problems) || [];
+        const sites = item.sites || [];
         return [
             link(`/instances/${encodeURIComponent(item.name)}`, esc(item.name)),
-            item.ranToday ? pill('今日已跑', 'ok') : pill(item.siemens && item.siemens.lastRunDate ? `上次 ${item.siemens.lastRunDate}` : '无记录', 'warn'),
-            item.siemensLocked ? pill('被锁定', 'bad') : pill('正常', 'ok'),
+            item.ranToday ? pill('今日已跑', 'ok') : pill('今日未跑', 'warn'),
+            pill(levelText(item.level), levelKind(item.level)),
+            sites.map((site) => siteSummary(site)).join(' ') || '—',
             lastRun.hasRecord
-
                 ? `${esc(lastRun.finishedAt)}<div class="sub">耗时 ${duration(lastRun.durationSeconds)}</div>`
                 : pill('等待下一次运行', 'mute'),
             { num: true, html: lastRun.exceptionCount > 0 ? pill(`${lastRun.exceptionCount}`, 'bad') : esc(lastRun.exceptionCount || 0) },
-            { num: true, html: esc(item.contentBankReady || 0) },
-            health.length === 0 ? pill('正常', 'ok') : health.map((text) => pill(text, 'warn')).join(' ')
+            siteProblems(sites)
         ];
     });
 
@@ -57,14 +65,33 @@ export async function renderOverview(container) {
         + `<div class="section-title">实例</div>`
         + card('', table([
             { label: '实例' },
-            { label: '西门子' },
-            { label: '站点锁定' },
+            { label: '今日' },
+            { label: '健康度' },
+            { label: '各站点' },
             { label: '最近运行' },
             { label: '异常', num: true },
-            { label: '内容库可用', num: true },
-            { label: '健康度' }
-        ], rows))
+            { label: '问题' }
+        ], rows));
+}
 
-        + `<div class="section-title">互评闭环</div>`
-        + card('', pipelineCard(data.pipeline));
+/** 每个站点上报的问题，没有就显示正常。 */
+function siteProblems(sites) {
+    const problems = [];
+    sites.forEach((site) => {
+        (site.problems || []).forEach((text) => problems.push(text));
+    });
+    return problemPills(problems);
+}
+
+function levelText(level) {
+    if (level === 'BAD') {
+        return '需处理';
+    }
+    if (level === 'WARN') {
+        return '有提示';
+    }
+    if (level === 'OK') {
+        return '正常';
+    }
+    return '未知';
 }

@@ -170,7 +170,7 @@ public class DashboardServerTest {
     public void 各接口在登录后都能访问() throws Exception {
         String cookie = login();
         for (String path : Arrays.asList("/api/overview", "/api/instances", "/api/runs",
-                "/api/config", "/api/pipeline",
+                "/api/config",
                 "/api/instances/auto-sign-in", "/api/instances/auto-sign-in?history=5&logs=1&tail=20")) {
             Response response = request("GET", path, null, cookie);
             assertEquals("接口 " + path + " 应返回 200，实际 " + response.status, 200, response.status);

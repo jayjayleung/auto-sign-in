@@ -60,20 +60,20 @@ public class ArchitectureTest {
         FORBIDDEN.put(ROOT_PACKAGE + ".task", new String[]{
                 ROOT_PACKAGE + ".dashboard",
                 ROOT_PACKAGE + ".history"});
-        // 看板只读模型与运行记录，不许认识站点实现（Phase 2 的目标，现有一处豁免）。
+        // 看板只读模型、运行记录与快照契约，不许认识站点实现。
+        // 站点标识、配置项元数据这类装配知识一律放在 app 层（DashboardApplication）。
         FORBIDDEN.put(ROOT_PACKAGE + ".dashboard", new String[]{
-                ROOT_PACKAGE + ".task"});
+                ROOT_PACKAGE + ".task",
+                ROOT_PACKAGE + ".site"});
     }
 
     /**
      * 已知违规：{相对源码根的路径, 它引用了的不该引用的包}。
      * <p>
-     * 每一项都要注明原因与计划修复的阶段；修好后必须同时删掉这一项，
-     * 否则「豁免已过期」这条测试会失败。
+     * 空表示当前没有豁免。新增豁免必须同时说明原因与计划修复的阶段，
+     * 且「豁免已过期」这条测试会强制在修好后删除。
      */
     private static final String[][] KNOWN_VIOLATIONS = {
-            // Phase 2 把锁定时长的计算挪回站点侧、快照里直接给文案后即可删除。
-            {"dashboard/InstanceState.java", ROOT_PACKAGE + ".task"}
     };
 
     @Test

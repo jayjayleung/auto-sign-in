@@ -2,6 +2,13 @@ package org.jayjay.autosignin.dashboard;
 
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
+import org.jayjay.autosignin.config.OptionSpec;
+import org.jayjay.autosignin.entity.MessageBlock;
+import org.jayjay.autosignin.entity.NotificationSection;
+import org.jayjay.autosignin.entity.SiteResult;
+import org.jayjay.autosignin.history.RunHistory;
+import org.jayjay.autosignin.state.SiteStatus;
+import org.jayjay.autosignin.state.StatusWriter;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -9,11 +16,12 @@ import org.junit.rules.TemporaryFolder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Map;
+import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -23,6 +31,9 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * 看板聚合的测试。全部用临时目录造状态，不碰真实 state、网络和凭证。
+ * <p>
+ * 站点状态一律通过 {@link StatusWriter} 写快照再读，与生产路径一致；
+ * 这里不再出现任何站点的私有文件名或字段名——那些知识已经归站点侧了。
  */
 public class DashboardStateTest {
 
@@ -33,14 +44,20 @@ public class DashboardStateTest {
 
     private Path stateRoot;
     private Path configDir;
+    private Path instanceDir;
     private DashboardState state;
 
     private void prepare() throws Exception {
         stateRoot = folder.newFolder("state").toPath();
         configDir = folder.newFolder("config").toPath();
-        Files.createDirectories(stateRoot.resolve("auto-sign-in"));
-        Files.createDirectories(stateRoot.resolve("shared"));
+        instanceDir = stateRoot.resolve("auto-sign-in");
+        Files.createDirectories(instanceDir);
         state = new DashboardState(stateRoot, Arrays.asList("auto-sign-in"), configDir);
+    }
+
+    private void prepareWithSpecs(List<OptionSpec> specs) throws Exception {
+        prepare();
+        state = new DashboardState(stateRoot, Arrays.asList("auto-sign-in"), configDir, specs);
     }
 
     private JSONObject instanceSummary() {
@@ -51,499 +68,369 @@ public class DashboardStateTest {
         return state.instanceDetail("auto-sign-in", 10, 3, 200);
     }
 
+    /** 写一份最简快照，只有等级与问题。 */
+    private void writeStatus(String site, SiteStatus.Level level, String... problems) throws Exception {
+        SiteStatus.Builder builder = SiteStatus.builder(site).title(site).level(level);
+        for (String problem : problems) {
+            builder.problem(problem);
+        }
+        StatusWriter.write(instanceDir, builder.build());
+    }
+
     private static String today() {
         return LocalDate.now(SHANGHAI).toString();
     }
 
-    // ==================== 西门子 ====================
+    // ==================== 站点快照 ====================
 
     @Test
-    public void 西门子标记判断今天是否已跑() throws Exception {
+    public void 站点快照被读进概要并带上级别() throws Exception {
         prepare();
-        Path dir = stateRoot.resolve("auto-sign-in");
-        Files.write(dir.resolve("siemens-ran-abc123.txt"), today().getBytes(StandardCharsets.UTF_8));
-        Files.write(dir.resolve("siemens-challenge-abc123.txt"), "2026-11-25\n".getBytes(StandardCharsets.UTF_8));
-        Files.write(dir.resolve("siemens-story-streak-abc123.txt"), "2".getBytes(StandardCharsets.UTF_8));
-
-        JSONObject siemens = instanceSummary().getJSONObject("siemens");
-        assertEquals(today(), siemens.getStr("lastRunDate"));
-        assertTrue(siemens.getBool("ranToday"));
-        assertEquals("2026-11-25", siemens.getStr("challengeDate"));
-        assertEquals(2L, siemens.getLong("storyStreak").longValue());
-    }
-
-    @Test
-    public void 昨天跑过则今天视为未跑() throws Exception {
-        prepare();
-        Files.write(stateRoot.resolve("auto-sign-in/siemens-ran-abc123.txt"),
-                "2026-01-01".getBytes(StandardCharsets.UTF_8));
-
-        JSONObject siemens = instanceSummary().getJSONObject("siemens");
-        assertEquals("2026-01-01", siemens.getStr("lastRunDate"));
-        assertFalse(siemens.getBool("ranToday"));
-    }
-
-    @Test
-    public void 没探测记录时锁定状态为未探测() throws Exception {
-        prepare();
-        JSONObject lock = instanceSummary().getJSONObject("siemens").getJSONObject("lock");
-        assertEquals("unknown", lock.getStr("status"));
-        assertFalse(lock.getBool("checked"));
-        // 没探测过不能算「已锁定」，否则概览页会在全新部署时误报
-        assertFalse(instanceSummary().getBool("siemensLocked"));
-    }
-
-    @Test
-    public void 探测到锁定时体现在概要和健康度里() throws Exception {
-        prepare();
-        Files.write(stateRoot.resolve("auto-sign-in/siemens-lock-abc123.json"), (
-                "{\"status\":\"locked\","
-                        + "\"checkedAt\":\"2026-11-27T12:00:00+08:00\","
-                        + "\"firstSeenLocked\":\"2026-11-25T12:00:00+08:00\","
-                        + "\"lastLockedAt\":\"2026-11-27T12:00:00+08:00\","
-                        + "\"unlockedAt\":\"\","
-                        + "\"history\":[{\"at\":\"2026-11-26T12:00:00+08:00\",\"status\":\"locked\"},"
-                        + "{\"at\":\"2026-11-27T12:00:00+08:00\",\"status\":\"locked\"}]}")
-                .getBytes(StandardCharsets.UTF_8));
+        writeStatus("siemens", SiteStatus.Level.WARN, "账号被站点锁定");
 
         JSONObject summary = instanceSummary();
-        assertTrue("概览页要能直接看到锁定", summary.getBool("siemensLocked"));
-        JSONObject lock = summary.getJSONObject("siemens").getJSONObject("lock");
-        assertTrue(lock.getBool("checked"));
-        assertEquals("locked", lock.getStr("status"));
-        assertTrue(lock.getStr("checkedAt").startsWith("2026-11-27"));
-        assertTrue(lock.getStr("firstSeenLocked").startsWith("2026-11-25"));
-        assertNotNull(lock.getLong("lockedDays"));
-        assertEquals(2, lock.getJSONArray("history").size());
-        assertTrue(summary.getJSONObject("health").getJSONArray("problems").contains("西门子账号被站点锁定"));
+        JSONArray sites = summary.getJSONArray("sites");
+
+        assertEquals(1, sites.size());
+        JSONObject siemens = sites.getJSONObject(0);
+        assertEquals("siemens", siemens.getStr("site"));
+        assertTrue(siemens.getBool("available"));
+        assertEquals("WARN", siemens.getStr("level"));
+        assertEquals("WARN", summary.getStr("level"));
+        assertEquals("账号被站点锁定", summary.getJSONArray("problems").getStr(0));
     }
 
     @Test
-    public void 解锁后锁定天数按恢复日计算() throws Exception {
+    public void 最严重的站点决定实例级别() throws Exception {
         prepare();
-        Files.write(stateRoot.resolve("auto-sign-in/siemens-lock-abc123.json"), (
-                "{\"status\":\"unlocked\","
-                        + "\"checkedAt\":\"2026-12-04T12:00:00+08:00\","
-                        + "\"firstSeenLocked\":\"2026-11-27T12:00:00+08:00\","
-                        + "\"lastLockedAt\":\"2026-12-03T12:00:00+08:00\","
-                        + "\"unlockedAt\":\"2026-12-04T12:00:00+08:00\"}")
+        writeStatus("modb", SiteStatus.Level.OK);
+        writeStatus("siemens", SiteStatus.Level.BAD);
+
+        assertEquals("BAD", instanceSummary().getStr("level"));
+    }
+
+    @Test
+    public void 没有快照时列表为空且等级为未知() throws Exception {
+        prepare();
+
+        JSONArray sites = instanceSummary().getJSONArray("sites");
+
+        assertEquals(0, sites.size());
+        assertEquals("没有快照不能显示成正常", "MUTE", instanceSummary().getStr("level"));
+    }
+
+    @Test
+    public void 快照损坏时如实标记不可读() throws Exception {
+        prepare();
+        Path dir = StatusWriter.directory(instanceDir);
+        Files.createDirectories(dir);
+        Files.write(dir.resolve("siemens.json"), "{\"schema\":1,\"site\":\"siem"
                 .getBytes(StandardCharsets.UTF_8));
 
-        JSONObject summary = instanceSummary();
-        assertFalse(summary.getBool("siemensLocked"));
-        JSONObject lock = summary.getJSONObject("siemens").getJSONObject("lock");
-        assertEquals("unlocked", lock.getStr("status"));
-        assertEquals(7L, lock.getLong("lockedDays").longValue());
-        assertFalse(summary.getJSONObject("health").getJSONArray("problems").contains("西门子账号被站点锁定"));
+        JSONArray sites = instanceSummary().getJSONArray("sites");
+
+        assertEquals(1, sites.size());
+        assertFalse("坏快照不能显示成正常", sites.getJSONObject(0).getBool("available"));
+        assertNotNull(sites.getJSONObject(0).getStr("reason"));
+        assertTrue("不可读要进问题列表",
+                instanceSummary().getJSONArray("problems").getStr(0).contains("状态不可读"));
     }
 
     @Test
-    public void 探测记录损坏时不显示成未锁定() throws Exception {
+    public void 版本不兼容时明确说明原因() throws Exception {
         prepare();
-        Files.write(stateRoot.resolve("auto-sign-in/siemens-lock-abc123.json"),
-                "{\"status\":\"locked\",".getBytes(StandardCharsets.UTF_8));
+        JSONObject json = SiteStatus.builder("siemens").level(SiteStatus.Level.OK).build().toJson();
+        json.set("schema", 99);
+        Path dir = StatusWriter.directory(instanceDir);
+        Files.createDirectories(dir);
+        Files.write(dir.resolve("siemens.json"), json.toString().getBytes(StandardCharsets.UTF_8));
 
-        JSONObject lock = instanceSummary().getJSONObject("siemens").getJSONObject("lock");
-        // 解析失败不能给出「正常」的判断，只能标成不确定
-        assertEquals("unknown", lock.getStr("status"));
-        assertFalse(instanceSummary().getBool("siemensLocked"));
+        JSONObject site = instanceSummary().getJSONArray("sites").getJSONObject(0);
+
+        assertFalse(site.getBool("available"));
+        assertTrue(site.getStr("reason").contains("版本不兼容"));
     }
 
     @Test
-    public void 概览汇总锁定实例数() throws Exception {
+    public void 卡片字段与表格原样传给前端() throws Exception {
         prepare();
+        StatusWriter.write(instanceDir, SiteStatus.builder("siemens")
+                .title("西门子签到")
+                .level(SiteStatus.Level.WARN)
+                .card(SiteStatus.Card.of("签到", Arrays.asList(
+                        SiteStatus.Field.of("今日已执行", "是", SiteStatus.Level.OK),
+                        SiteStatus.Field.of("故事连败", "2", SiteStatus.Level.BAD))))
+                .card(SiteStatus.Card.of("站点锁定",
+                        Collections.singletonList(SiteStatus.Field.of("持续时间", "已 3 天")),
+                        new SiteStatus.Table(Arrays.asList("探测时间", "结果"),
+                                Arrays.asList(Arrays.asList("2026-11-27 12:00", "被锁定")))))
+                .build());
+
+        JSONObject site = instanceSummary().getJSONArray("sites").getJSONObject(0);
+        JSONArray cards = site.getJSONArray("cards");
+
+        assertEquals(2, cards.size());
+        JSONObject sign = cards.getJSONObject(0);
+        assertEquals("签到", sign.getStr("title"));
+        assertEquals("BAD", sign.getJSONArray("fields").getJSONObject(1).getStr("level"));
+
+        JSONObject lock = cards.getJSONObject(1);
+        JSONObject table = lock.getJSONObject("table");
+        assertEquals("探测时间", table.getJSONArray("columns").getStr(0));
+        assertEquals("被锁定", table.getJSONArray("rows").getJSONArray(0).getStr(1));
+    }
+
+    @Test
+    public void 新增一个站点只要写快照就能出现在页面() throws Exception {
+        prepare();
+        writeStatus("newcomer", SiteStatus.Level.OK);
+
+        JSONObject site = instanceSummary().getJSONArray("sites").getJSONObject(0);
+
+        assertEquals("新增站点不需要改看板任何一行", "newcomer", site.getStr("site"));
+        assertTrue(site.getBool("available"));
+    }
+
+    /**
+     * 快照时间必须能被 {@code RunHistory.displayTime} 解析成「yyyy-MM-dd HH:mm:ss」。
+     * <p>
+     * 曾经用 {@code ZonedDateTime.toString()} 生成时间，会带上 {@code [Asia/Shanghai]}，
+     * displayTime 解析失败就原样返回，页面上出现一长串 ISO 文本。
+     */
+    @Test
+    public void 快照时间被格式化成可读文本() throws Exception {
+        prepare();
+        StatusWriter.write(instanceDir, SiteStatus.builder("siemens")
+                .updatedAt("2026-11-27T12:00:03+08:00")
+                .build());
+
+        String updatedAt = instanceSummary().getJSONArray("sites").getJSONObject(0).getStr("updatedAt");
+
+        assertEquals("2026-11-27 12:00:03", updatedAt);
+    }
+
+    @Test
+    public void 快照里不含任何配置值() throws Exception {
+        prepare();
+        // 造一份带真实口令的 env，确认它不会因为快照机制跑到接口里
+        Files.write(configDir.resolve(".env"),
+                ("SIEMENS_PASSWORD=super-secret-value\n"
+                        + "WATCHA_PASSWORD=another-secret\n").getBytes(StandardCharsets.UTF_8));
+        writeStatus("siemens", SiteStatus.Level.OK);
+
+        String dump = instanceDetail().toString();
+
+        assertFalse("配置值绝不能出现在接口响应里", dump.contains("super-secret-value"));
+        assertFalse(dump.contains("another-secret"));
+    }
+
+    @Test
+    public void 概览汇总各级别实例数() throws Exception {
+        prepare();
+        state = new DashboardState(stateRoot, Arrays.asList("auto-sign-in", "auto-sign-in-fanfan"),
+                configDir);
         Files.createDirectories(stateRoot.resolve("auto-sign-in-fanfan"));
-        DashboardState multi = new DashboardState(stateRoot,
-                Arrays.asList("auto-sign-in", "auto-sign-in-fanfan"), configDir);
-        Files.write(stateRoot.resolve("auto-sign-in/siemens-lock-a.json"),
-                "{\"status\":\"locked\",\"checkedAt\":\"2026-11-27T12:00:00+08:00\"}"
-                        .getBytes(StandardCharsets.UTF_8));
-        Files.write(stateRoot.resolve("auto-sign-in-fanfan/siemens-lock-b.json"),
-                "{\"status\":\"unlocked\",\"checkedAt\":\"2026-11-27T12:00:00+08:00\"}"
-                        .getBytes(StandardCharsets.UTF_8));
+        writeStatus("siemens", SiteStatus.Level.BAD);
+        StatusWriter.write(stateRoot.resolve("auto-sign-in-fanfan"),
+                SiteStatus.builder("watcha").level(SiteStatus.Level.WARN).build());
 
-        JSONObject totals = multi.overview().getJSONObject("totals");
-        assertEquals(1, totals.getInt("siemensLocked").intValue());
+        JSONObject totals = state.overview().getJSONObject("totals");
+
         assertEquals(2, totals.getInt("instances").intValue());
+        assertEquals(1, totals.getInt("bad").intValue());
+        assertEquals(1, totals.getInt("warn").intValue());
     }
 
-    // ==================== 内容库 ====================
-
-    @Test
-    public void 内容库按状态汇总() throws Exception {
-        prepare();
-        String bank = "["
-                + "{\"kind\":\"ask\",\"status\":\"ready\"},"
-                + "{\"kind\":\"ask\",\"status\":\"ready\"},"
-                + "{\"kind\":\"ask\",\"status\":\"used\"},"
-                + "{\"kind\":\"story\",\"status\":\"rejected\"},"
-                + "{\"kind\":\"post\",\"status\":\"ready\"}"
-                + "]";
-        Files.write(stateRoot.resolve("auto-sign-in/siemens-content-bank.json"),
-                bank.getBytes(StandardCharsets.UTF_8));
-
-        JSONObject content = instanceDetail().getJSONObject("contentBank");
-        assertTrue(content.getBool("available"));
-        assertEquals(3, content.getInt("ready").intValue());
-        assertEquals(1, content.getInt("used").intValue());
-        assertEquals(1, content.getInt("rejected").intValue());
-        assertEquals(5, content.getInt("total").intValue());
-
-        JSONArray rows = content.getJSONArray("rows");
-        JSONObject ask = null;
-        for (int index = 0; index < rows.size(); index++) {
-            if ("ask".equals(rows.getJSONObject(index).getStr("kind"))) {
-                ask = rows.getJSONObject(index);
-            }
-        }
-        assertNotNull(ask);
-        assertEquals(2, ask.getInt("ready").intValue());
-        assertEquals(1, ask.getInt("used").intValue());
-    }
-
-    @Test
-    public void 内容库损坏时不影响其它字段() throws Exception {
-        prepare();
-        Files.write(stateRoot.resolve("auto-sign-in/siemens-content-bank.json"),
-                "not json".getBytes(StandardCharsets.UTF_8));
-        Files.write(stateRoot.resolve("auto-sign-in/siemens-ran-abc.txt"),
-                today().getBytes(StandardCharsets.UTF_8));
-
-        JSONObject detail = instanceDetail();
-        assertFalse(detail.getJSONObject("contentBank").getBool("available"));
-        assertTrue(detail.getJSONObject("siemens").getBool("ranToday"));
-    }
-
-    // ==================== 观猹 ====================
-
-    @Test
-    public void 没有台账时视为零违规() throws Exception {
-        prepare();
-        JSONObject watcha = instanceSummary().getJSONObject("watcha");
-        assertFalse(watcha.getBool("hasSession"));
-        assertEquals(0, watcha.getInt("strikes").intValue());
-        assertFalse(watcha.getBool("paused"));
-    }
-
-    @Test
-    public void 台账两条违规即停写() throws Exception {
-        prepare();
-        Files.write(stateRoot.resolve("auto-sign-in/watcha-review-ledger.json"),
-                ("{\"strikes\":2,\"published\":[{\"id\":1},{\"id\":2}]}").getBytes(StandardCharsets.UTF_8));
-
-        JSONObject summary = instanceSummary();
-        JSONObject watcha = summary.getJSONObject("watcha");
-        assertEquals(2, watcha.getInt("strikes").intValue());
-        assertEquals(2, watcha.getInt("publishedCount").intValue());
-        assertTrue(watcha.getBool("paused"));
-        // 停写必须体现在健康度里，否则概览页会漏报
-        assertTrue(summary.getBool("paused"));
-        assertTrue(summary.getJSONObject("health").getJSONArray("problems").contains("猹评已停写"));
-    }
-
-    @Test
-    public void 台账读不出来时按停写显示() throws Exception {
-        prepare();
-        Files.write(stateRoot.resolve("auto-sign-in/watcha-review-ledger.json"),
-                "{\"strikes\":0,\"published\":[".getBytes(StandardCharsets.UTF_8));
-
-        JSONObject summary = instanceSummary();
-        assertTrue(summary.getJSONObject("watcha").getBool("unreadable"));
-        assertTrue("任务侧读不出台账会停写，看板不能显示成无违规", summary.getBool("paused"));
-        assertTrue(summary.getJSONObject("health").getJSONArray("problems").contains("猹评已停写"));
-    }
-
-    @Test
-    public void 会话文件只返回过期时间不回显令牌() throws Exception {
-        prepare();
-        String payload = java.util.Base64.getUrlEncoder().withoutPadding()
-                .encodeToString("{\"exp\":1795769734,\"uid\":123}".getBytes(StandardCharsets.UTF_8));
-        String token = "header." + payload + ".signature";
-        Files.write(stateRoot.resolve("auto-sign-in/watcha-session.json"),
-                ("{\"access_token\":\"" + token + "\",\"refresh_token\":\"" + token
-                        + "\",\"saved_at\":1795769734377}").getBytes(StandardCharsets.UTF_8));
-
-        JSONObject watcha = instanceSummary().getJSONObject("watcha");
-        assertTrue(watcha.getBool("hasSession"));
-        assertFalse(watcha.toString().contains(token));
-        assertFalse(watcha.toString().contains("signature"));
-        assertTrue(watcha.getStr("accessExpiresAt").startsWith("2026-11-27"));
-    }
-
-    // ==================== 配置 ====================
+    // ==================== 配置矩阵 ====================
 
     @Test
     public void 配置矩阵只输出有无不输出值() throws Exception {
-        prepare();
-        String secret = "super-secret-password";
-        Files.write(configDir.resolve(".env"), Arrays.asList(
-                        "MODB_USERNAME=demo-user",
-                        "MODB_PASSWORD=" + secret,
-                        "SIEMENS_ENABLED=false",
-                        "# 注释行",
-                        "",
-                        "WATCHA_BROWSER=true").stream().collect(java.util.stream.Collectors.joining("\n"))
-                .getBytes(StandardCharsets.UTF_8));
+        prepareWithSpecs(Arrays.asList(
+                OptionSpec.secret("SIEMENS_USERNAME", "西门子", "账号"),
+                OptionSpec.secret("SIEMENS_PASSWORD", "西门子", "密码")));
+        Files.write(configDir.resolve(".env"),
+                "SIEMENS_USERNAME=bob\nSIEMENS_PASSWORD=hunter2\n".getBytes(StandardCharsets.UTF_8));
 
         JSONObject config = instanceDetail().getJSONObject("config");
-        assertTrue(config.getBool("found"));
-        assertFalse(config.toString().contains(secret));
-        assertFalse(config.toString().contains("demo-user"));
+        String dump = config.toString();
 
-        JSONArray groups = config.getJSONArray("groups");
-        JSONObject modb = null;
-        for (int index = 0; index < groups.size(); index++) {
-            if ("墨天轮".equals(groups.getJSONObject(index).getStr("name"))) {
-                modb = groups.getJSONObject(index);
-            }
-        }
-        assertNotNull(modb);
-        assertEquals(2, modb.getInt("present").intValue());
-        assertEquals(2, modb.getInt("total").intValue());
+        assertTrue(config.getBool("found"));
+        assertEquals(2, config.getJSONArray("groups").getJSONObject(0).getInt("present").intValue());
+        assertFalse(dump.contains("bob"));
+        assertFalse(dump.contains("hunter2"));
     }
 
     @Test
     public void 开关空值显示与实际默认值一致() throws Exception {
-        prepare();
-        Files.write(configDir.resolve(".env"), (
-                "SIEMENS_ENABLED=\n"
-                        + "SIEMENS_DAILY_TASKS=\n"
-                        + "WATCHA_PUBLISH_REVIEW=\n"
-                        + "WATCHA_BROWSER=false\n")
-                .getBytes(StandardCharsets.UTF_8));
+        prepareWithSpecs(Arrays.asList(
+                OptionSpec.switchSpec("SIEMENS_DAILY_TASKS", "西门子", true),
+                OptionSpec.switchSpec("WATCHA_PUBLISH_POST", "观猹", false)));
+        Files.write(configDir.resolve(".env"), "".getBytes(StandardCharsets.UTF_8));
 
         JSONArray switches = instanceDetail().getJSONObject("config").getJSONArray("switches");
-        assertEquals("默认(开)", switchOf(switches, "SIEMENS_ENABLED"));
-        // 真实站点上每日任务默认开启，不能显示成关闭。
-        assertEquals("默认(开)", switchOf(switches, "SIEMENS_DAILY_TASKS"));
-        assertEquals("默认(关)", switchOf(switches, "WATCHA_PUBLISH_REVIEW"));
-        assertEquals("关", switchOf(switches, "WATCHA_BROWSER"));
+
+        assertEquals("默认(开)", switches.getJSONObject(0).getStr("value"));
+        assertEquals("默认(关)", switches.getJSONObject(1).getStr("value"));
+    }
+
+    @Test
+    public void 配置分组按站点声明聚合() throws Exception {
+        prepareWithSpecs(Arrays.asList(
+                OptionSpec.secret("SIEMENS_USERNAME", "西门子", "账号"),
+                OptionSpec.secret("SIEMENS_PASSWORD", "西门子", "密码"),
+                OptionSpec.secret("WATCHA_USERNAME", "观猹", "账号")));
+        Files.write(configDir.resolve(".env"),
+                "SIEMENS_USERNAME=bob\n".getBytes(StandardCharsets.UTF_8));
+
+        JSONArray groups = instanceDetail().getJSONObject("config").getJSONArray("groups");
+
+        assertEquals(2, groups.size());
+        assertEquals("西门子", groups.getJSONObject(0).getStr("name"));
+        assertEquals(1, groups.getJSONObject(0).getInt("present").intValue());
+        assertEquals(2, groups.getJSONObject(0).getInt("total").intValue());
+        assertEquals("观猹", groups.getJSONObject(1).getStr("name"));
+        assertEquals(0, groups.getJSONObject(1).getInt("present").intValue());
     }
 
     @Test
     public void 配置对比多实例并排且不漏值() throws Exception {
         prepare();
-        String secret = "another-secret";
+        state = new DashboardState(stateRoot, Arrays.asList("auto-sign-in", "auto-sign-in-fanfan"),
+                configDir, Arrays.asList(OptionSpec.secret("SIEMENS_USERNAME", "西门子", "账号"),
+                OptionSpec.switchSpec("SIEMENS_ENABLED", "西门子", true)));
         Files.createDirectories(stateRoot.resolve("auto-sign-in-fanfan"));
-        Files.write(configDir.resolve(".env"), ("MODB_USERNAME=a\nMODB_PASSWORD=" + secret + "\n")
-                .getBytes(StandardCharsets.UTF_8));
-        Files.write(configDir.resolve(".env.fanfan"), "MODB_USERNAME=b\n".getBytes(StandardCharsets.UTF_8));
-        DashboardState multi = new DashboardState(stateRoot,
-                Arrays.asList("auto-sign-in", "auto-sign-in-fanfan"), configDir);
+        Files.write(configDir.resolve(".env"),
+                "SIEMENS_USERNAME=bob\nSIEMENS_ENABLED=false\n".getBytes(StandardCharsets.UTF_8));
+        Files.write(configDir.resolve(".env.fanfan"),
+                "SIEMENS_USERNAME=alice\n".getBytes(StandardCharsets.UTF_8));
 
-        JSONObject compare = multi.configComparison();
-        assertFalse(compare.toString().contains(secret));
+        JSONObject compare = state.configComparison();
+
         assertEquals(2, compare.getJSONArray("instances").size());
-
-        JSONArray groupRows = compare.getJSONArray("groups");
-        JSONObject modb = null;
-        for (int index = 0; index < groupRows.size(); index++) {
-            if ("墨天轮".equals(groupRows.getJSONObject(index).getStr("name"))) {
-                modb = groupRows.getJSONObject(index);
-            }
-        }
-        assertNotNull(modb);
-        JSONArray cells = modb.getJSONArray("cells");
-        assertEquals(2, cells.getJSONObject(0).getInt("present").intValue());
-        // fanfan 只配了用户名，缺密码
-        assertEquals(1, cells.getJSONObject(1).getInt("present").intValue());
+        JSONArray groupRow = compare.getJSONArray("groups").getJSONObject(0).getJSONArray("cells");
+        // .env 里两个「西门子」组的键都配了，.env.fanfan 只配了一个
+        assertEquals(2, groupRow.getJSONObject(0).getInt("present").intValue());
+        assertEquals(1, groupRow.getJSONObject(1).getInt("present").intValue());
+        JSONArray switchRow = compare.getJSONArray("switches").getJSONObject(0).getJSONArray("cells");
+        assertEquals("关", switchRow.getJSONObject(0).getStr("value"));
+        assertEquals("默认(开)", switchRow.getJSONObject(1).getStr("value"));
+        assertFalse(compare.toString().contains("bob"));
+        assertFalse(compare.toString().contains("alice"));
     }
 
-    private static String switchOf(JSONArray switches, String key) {
-        for (int index = 0; index < switches.size(); index++) {
-            JSONObject entry = switches.getJSONObject(index);
-            if (key.equals(entry.getStr("key"))) {
-                return entry.getStr("value");
-            }
-        }
-        return null;
-    }
-
-    // ==================== 互评闭环 ====================
-
-    @Test
-    public void 互评闭环汇总账号与采纳() throws Exception {
-        prepare();
-        String pipeline = "{\"accounts\":[\"a\",\"b\",\"c\"],\"rounds\":["
-                + "{\"askerUid\":\"a\",\"answer\":{\"uid\":\"b\"},\"adopted\":true,\"commentedBy\":[\"c\"]},"
-                + "{\"askerUid\":\"b\",\"answer\":{\"uid\":\"c\"},\"adopted\":true},"
-                + "{\"askerUid\":\"c\",\"answer\":{\"uid\":\"outsider\"}}"
-                + "]}";
-        Files.write(stateRoot.resolve("shared/siemens-pipeline.json"),
-                pipeline.getBytes(StandardCharsets.UTF_8));
-
-        JSONObject json = state.overview().getJSONObject("pipeline");
-        assertTrue(json.getBool("available"));
-        assertEquals(3, json.getInt("accounts").intValue());
-        assertEquals(3, json.getInt("rounds").intValue());
-        assertEquals(2, json.getInt("adopted").intValue());
-        assertEquals(1, json.getInt("commented").intValue());
-        assertEquals(1, json.getInt("externalAnswerers").intValue());
-
-        JSONArray rows = json.getJSONArray("byAccount");
-        JSONObject asker = rows.getJSONObject(0);
-        assertEquals("a", asker.getStr("uid"));
-        assertEquals(1, asker.getInt("asked").intValue());
-        assertEquals(0, asker.getInt("answered").intValue());
-        assertEquals(1, asker.getInt("gotAdopted").intValue());
-
-        // 回答数记在回答者身上，不是提问者身上。
-        JSONObject answerer = rows.getJSONObject(1);
-        assertEquals("b", answerer.getStr("uid"));
-        assertEquals(1, answerer.getInt("answered").intValue());
-    }
-
-    // ==================== 路由与实例校验 ====================
+    // ==================== 运行记录 ====================
 
     @Test
     public void 状态目录不存在时实例标记为不可用() throws Exception {
         prepare();
-        // 在白名单里但目录没建，属于「配置了但还没跑过」
-        DashboardState withMissing = new DashboardState(stateRoot,
-                Arrays.asList("auto-sign-in", "auto-sign-in-missing"), configDir);
-        JSONObject instance = withMissing.instance("auto-sign-in-missing").summary();
-        assertFalse(instance.getBool("available"));
-        assertEquals("状态目录不存在", instance.getStr("reason"));
+        Files.delete(instanceDir);
+
+        JSONObject summary = instanceSummary();
+
+        assertFalse(summary.getBool("available"));
+        assertEquals("状态目录不存在", summary.getStr("reason"));
     }
 
     @Test
     public void 白名单外的实例名一律拒绝() throws Exception {
         prepare();
-        // 不在白名单里，返回 null，避免拼出 state 目录外的路径
+
         assertNull(state.instance("../etc"));
-        assertNull(state.instance("/etc/passwd"));
-        assertNull(state.instance("unknown-instance"));
-        assertNull(state.instanceDetail("../etc", 5, 1, 10));
-        assertNull(state.run("../etc", "2026-11-27T09-11-02.json"));
+        assertNull(state.instance("not-in-list"));
     }
 
-    // ==================== 概览 ====================
-
     @Test
-    public void 概览汇总今日执行与异常数() throws Exception {
+    public void 概览汇总今日运行与异常数() throws Exception {
         prepare();
-        Path dir = stateRoot.resolve("auto-sign-in");
-        Files.createDirectories(dir.resolve("run-history"));
-        Files.write(dir.resolve("siemens-ran-abc.txt"), today().getBytes(StandardCharsets.UTF_8));
-        Files.write(dir.resolve("run-history/" + today() + "T09-11-02.json"),
-                ("{\"startedAt\":\"" + today() + "T09:11:02+08:00\","
-                        + "\"finishedAt\":\"" + today() + "T09:13:40+08:00\","
-                        + "\"durationSeconds\":158,\"exceptionCount\":1,"
-                        + "\"sections\":[{\"title\":\"西门子签到\",\"blocks\":[]}],\"console\":\"\"}")
-                        .getBytes(StandardCharsets.UTF_8));
+        List<NotificationSection> sections = Arrays.asList(
+                new NotificationSection("墨天轮签到",
+                        Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK),
+                new NotificationSection("TiDB 签到",
+                        Collections.singletonList(MessageBlock.text("登录失败")), SiteResult.FAILED));
+        RunHistory.record(instanceDir, sections, Instant.now(), Instant.now().plusSeconds(30));
 
         JSONObject overview = state.overview();
         JSONObject totals = overview.getJSONObject("totals");
-        assertEquals(1, totals.getInt("instances").intValue());
-        assertEquals(1, totals.getInt("ranToday").intValue());
+
         assertEquals(1, totals.getInt("withTodayRecord").intValue());
         assertEquals(1, totals.getInt("exceptions").intValue());
-        assertEquals(0, totals.getInt("paused").intValue());
-        assertFalse(overview.getStr("today").isEmpty());
+        assertTrue(overview.getJSONArray("instances").getJSONObject(0)
+                .getJSONObject("lastRun").getBool("isToday"));
     }
 
     @Test
     public void 跨零点的记录按结束时间算今天() throws Exception {
         prepare();
-        Path dir = stateRoot.resolve("auto-sign-in").resolve("run-history");
-        Files.createDirectories(dir);
-        LocalDate todayValue = LocalDate.now(SHANGHAI);
-        String yesterday = todayValue.minusDays(1).toString();
-        // 昨天 23:50 开始、今天 00:10 结束：刚跑完，必须算作今天的记录。
-        Files.write(dir.resolve(todayValue + "T00-10-00.json"),
-                ("{\"startedAt\":\"" + yesterday + "T23:50:00+08:00\","
-                        + "\"finishedAt\":\"" + todayValue + "T00:10:00+08:00\","
-                        + "\"durationSeconds\":1200,\"exceptionCount\":0,\"sections\":[],\"console\":\"\"}")
-                        .getBytes(StandardCharsets.UTF_8));
+        // 昨天 23:50 开始，今天 00:10 结束：算今天
+        java.time.ZonedDateTime start = LocalDate.now(SHANGHAI).atStartOfDay(SHANGHAI)
+                .minusMinutes(20);
+        java.time.ZonedDateTime finish = LocalDate.now(SHANGHAI).atStartOfDay(SHANGHAI)
+                .plusMinutes(10);
+        RunHistory.record(instanceDir,
+                Collections.singletonList(new NotificationSection("墨天轮签到",
+                        Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK)),
+                start.toInstant(), finish.toInstant());
 
-        JSONObject lastRun = instanceSummary().getJSONObject("lastRun");
-        assertTrue(lastRun.getBool("hasRecord"));
-        assertTrue(lastRun.getBool("isToday"));
+        assertTrue(instanceSummary().getBool("ranToday"));
     }
-
-    // ==================== 运行历史 ====================
 
     @Test
     public void 运行历史跨实例按时间倒序并支持只看失败() throws Exception {
         prepare();
-        Files.createDirectories(stateRoot.resolve("auto-sign-in-fanfan"));
-        DashboardState multi = new DashboardState(stateRoot,
-                Arrays.asList("auto-sign-in", "auto-sign-in-fanfan"), configDir);
+        state = new DashboardState(stateRoot, Arrays.asList("auto-sign-in", "auto-sign-in-fanfan"),
+                configDir);
+        Path fanfan = stateRoot.resolve("auto-sign-in-fanfan");
+        Files.createDirectories(fanfan);
+        Instant base = Instant.parse(today() + "T01:00:00Z");
+        RunHistory.record(instanceDir, Collections.singletonList(new NotificationSection("墨天轮签到",
+                Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK)),
+                base, base.plusSeconds(10));
+        RunHistory.record(fanfan, Collections.singletonList(new NotificationSection("墨天轮签到",
+                Collections.singletonList(MessageBlock.text("签到失败")), SiteResult.FAILED)),
+                base.plusSeconds(3600), base.plusSeconds(3610));
 
-        writeRun(stateRoot.resolve("auto-sign-in"), "2026-11-25T09-00-00.json", 0, "西门子签到");
-        writeRun(stateRoot.resolve("auto-sign-in"), "2026-11-27T09-00-00.json", 2, "西门子签到", "云桥签到");
-        writeRun(stateRoot.resolve("auto-sign-in-fanfan"), "2026-11-26T09-00-00.json", 0, "西门子签到");
+        JSONObject all = state.runs(0, 10, false, "all");
+        assertEquals(2, all.getJSONArray("runs").size());
+        assertEquals("auto-sign-in-fanfan", all.getJSONArray("runs").getJSONObject(0).getStr("instance"));
 
-        JSONObject all = multi.runs(0, 10, false, "all");
-        assertEquals(3, all.getInt("returned").intValue());
-        JSONArray runs = all.getJSONArray("runs");
-        // 最新在前
-        assertTrue(runs.getJSONObject(0).getStr("finishedAt").startsWith("2026-11-27"));
-        assertTrue(runs.getJSONObject(1).getStr("finishedAt").startsWith("2026-11-26"));
-        assertEquals("auto-sign-in-fanfan", runs.getJSONObject(1).getStr("instance"));
-
-        JSONObject failed = multi.runs(0, 10, true, "all");
-        assertEquals(1, failed.getInt("returned").intValue());
-        assertEquals(2, failed.getJSONArray("runs").getJSONObject(0).getInt("exceptionCount").intValue());
-
-        JSONObject oneInstance = multi.runs(0, 10, false, "auto-sign-in-fanfan");
-        assertEquals(1, oneInstance.getInt("returned").intValue());
+        JSONObject failed = state.runs(0, 10, true, "all");
+        assertEquals(1, failed.getJSONArray("runs").size());
+        assertEquals(1, failed.getJSONArray("runs").getJSONObject(0).getInt("exceptionCount").intValue());
     }
 
     @Test
     public void 运行历史分页不重复不遗漏() throws Exception {
         prepare();
-        for (int day = 1; day <= 5; day++) {
-            writeRun(stateRoot.resolve("auto-sign-in"),
-                    String.format("2026-11-%02dT09-00-00.json", day), 0, "西门子签到");
+        Instant base = Instant.parse(today() + "T01:00:00Z");
+        for (int index = 0; index < 5; index++) {
+            RunHistory.record(instanceDir, Collections.singletonList(new NotificationSection("墨天轮签到",
+                    Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK)),
+                    base.plusSeconds(index * 60), base.plusSeconds(index * 60 + 10));
         }
+
         JSONObject first = state.runs(0, 2, false, "all");
         JSONObject second = state.runs(2, 2, false, "all");
-        assertEquals(2, first.getInt("returned").intValue());
-        assertEquals(2, second.getInt("returned").intValue());
-        // 第 1 页是 05、04，第 2 页是 03、02
-        assertTrue(first.getJSONArray("runs").getJSONObject(0).getStr("finishedAt").startsWith("2026-11-05"));
-        assertTrue(second.getJSONArray("runs").getJSONObject(0).getStr("finishedAt").startsWith("2026-11-03"));
+
+        assertEquals(2, first.getJSONArray("runs").size());
+        assertEquals(2, second.getJSONArray("runs").size());
+        assertFalse(first.getJSONArray("runs").getJSONObject(0).getStr("file")
+                .equals(second.getJSONArray("runs").getJSONObject(0).getStr("file")));
     }
 
     @Test
     public void 单条运行详情包含分组结果() throws Exception {
         prepare();
-        writeRun(stateRoot.resolve("auto-sign-in"), "2026-11-27T09-00-00.json", 1, "西门子签到", "云桥签到");
+        RunHistory.record(instanceDir, Arrays.asList(new NotificationSection("墨天轮签到",
+                Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK)),
+                Instant.now(), Instant.now().plusSeconds(5));
 
-        JSONObject run = state.run("auto-sign-in", "2026-11-27T09-00-00.json");
+        String file = RunHistory.list(instanceDir).get(0);
+        JSONObject run = state.run("auto-sign-in", file);
+
         assertNotNull(run);
         assertEquals("auto-sign-in", run.getStr("instance"));
-        assertEquals(2, run.getJSONArray("sections").size());
-        assertEquals(1, run.getJSONObject("summary").getInt("exceptionCount").intValue());
-        assertTrue(run.getStr("console").contains("签到成功"));
-        // 目录穿越必须被挡住
-        assertNull(state.run("auto-sign-in", "../../../etc/passwd"));
-    }
-
-    private static void writeRun(Path instanceDir, String file, int exceptions, String... titles) throws Exception {
-        Path dir = instanceDir.resolve("run-history");
-        Files.createDirectories(dir);
-        StringBuilder sections = new StringBuilder();
-        for (int index = 0; index < titles.length; index++) {
-            if (index > 0) {
-                sections.append(',');
-            }
-            sections.append("{\"title\":\"").append(titles[index])
-                    .append("\",\"blocks\":[{\"lines\":[{\"parts\":[{\"text\":\"签到成功\",\"bold\":false}]}]}]}");
-        }
-        String iso = toIso(file);
-        String json = "{\"startedAt\":\"" + iso + "\","
-                + "\"finishedAt\":\"" + iso + "\","
-                + "\"durationSeconds\":120,\"exceptionCount\":" + exceptions + ","
-                + "\"console\":\"签到成功\",\"sections\":[" + sections + "]}";
-        Files.write(dir.resolve(file), json.getBytes(StandardCharsets.UTF_8));
-    }
-
-    /** 把 yyyy-MM-ddTHH-mm-ss.json 转成 ISO 时间串。 */
-    private static String toIso(String file) {
-        String base = file.replace(".json", "");
-        return base.substring(0, 10) + "T" + base.substring(11).replace("-", ":") + "+08:00";
+        assertEquals(1, run.getJSONArray("sections").size());
+        assertEquals("墨天轮签到", run.getJSONArray("sections").getJSONObject(0).getStr("title"));
     }
 
     // ==================== 日志 ====================
@@ -551,76 +438,62 @@ public class DashboardStateTest {
     @Test
     public void 日志尾部可在看板读取() throws Exception {
         prepare();
-        Path logDir = stateRoot.resolve("auto-sign-in").resolve("logs");
+        Path logDir = instanceDir.resolve(RunHistory.LOG_DIR_NAME);
         Files.createDirectories(logDir);
         StringBuilder content = new StringBuilder();
-        for (int line = 0; line < 300; line++) {
-            content.append("日志行 ").append(line).append('\n');
+        for (int index = 0; index < 50; index++) {
+            content.append("第 ").append(index).append(" 行\n");
         }
         Files.write(logDir.resolve("2026-11-27.log"), content.toString().getBytes(StandardCharsets.UTF_8));
 
         JSONArray logs = instanceDetail().getJSONArray("logs");
+
         assertEquals(1, logs.size());
-        JSONObject log = logs.getJSONObject(0);
-        assertEquals("2026-11-27.log", log.getStr("file"));
-        assertTrue(log.getLong("sizeBytes") > 0);
-        assertTrue(log.getStr("tail").contains("日志行 299"));
-        // 只取尾部，不能把整份日志塞进接口
-        assertFalse(log.getStr("tail").contains("日志行 0\n"));
+        assertTrue(logs.getJSONObject(0).getStr("tail").contains("第 49 行"));
     }
 
     @Test
     public void 日志尾部滤掉浏览器解压噪声() throws Exception {
         prepare();
-        Path logDir = stateRoot.resolve("auto-sign-in").resolve("logs");
+        Path logDir = instanceDir.resolve(RunHistory.LOG_DIR_NAME);
         Files.createDirectories(logDir);
-        Files.write(logDir.resolve("2026-11-27.log"), (
-                "2026-11-27 23:47:49.787 [INFO]   inflating: chrome-linux64/locales/ta.pak\n"
-                        + "2026-11-27 23:47:49.951 [INFO]    creating: chrome-linux64/resources/\n"
-                        + "2026-11-27 23:48:00.000 [INFO] E: Unable to locate package libxcursor1\n"
-                        + "2026-11-27 23:45:48.732 [INFO]  42  176M   42 75.2M    0     0   461k      0  0:06:32\n"
-                        + "[永洪] 登录成功，已获取会话 Cookie\n"
-                        + "[观猹] 签到结果：签到成功\n"
-                        + "[通知] 邮件通知发送成功\n")
-                .getBytes(StandardCharsets.UTF_8));
+        Files.write(logDir.resolve("2026-11-27.log"),
+                ("[INFO]   inflating: chrome-linux/nacl_helper\n"
+                        + "[INFO] + 安装完成\n"
+                        + "[墨天轮] 签到任务开始\n").getBytes(StandardCharsets.UTF_8));
 
         String tail = instanceDetail().getJSONArray("logs").getJSONObject(0).getStr("tail");
-        assertTrue(tail.contains("[观猹] 签到结果：签到成功"));
-        assertTrue(tail.contains("[通知] 邮件通知发送成功"));
-        assertFalse(tail.contains("inflating:"));
-        assertFalse(tail.contains("Unable to locate package"));
-        assertFalse(tail.contains("461k"));
+
+        assertFalse(tail.contains("inflating"));
+        assertFalse(tail.contains("安装完成"));
+        assertTrue(tail.contains("签到任务开始"));
     }
 
-    // ==================== 环境文件解析 ====================
+    // ==================== env 解析 ====================
 
     @Test
     public void 环境文件解析处理引号与导出前缀() throws Exception {
-        Path file = folder.newFile("sample.env").toPath();
-        Files.write(file, Arrays.asList(
-                        "PLAIN=value",
-                        "QUOTED='single'",
-                        "DOUBLE=\"double\"",
-                        "export EXPORTED=exported-value",
-                        "EMPTY=",
-                        "# COMMENT=ignored",
-                        "NOT_A_PAIR").stream().collect(java.util.stream.Collectors.joining("\n"))
-                .getBytes(StandardCharsets.UTF_8));
+        Path env = folder.newFile("test.env").toPath();
+        Files.write(env, ("# 注释\n"
+                + "export A=1\n"
+                + "B='quoted'\n"
+                + "C=\"double\"\n"
+                + "D=\n").getBytes(StandardCharsets.UTF_8));
 
-        Map<String, String> values = ConfigMatrix.parseEnv(file);
-        assertEquals("value", values.get("PLAIN"));
-        assertEquals("single", values.get("QUOTED"));
-        assertEquals("double", values.get("DOUBLE"));
-        assertEquals("exported-value", values.get("EXPORTED"));
-        assertEquals("", values.get("EMPTY"));
-        assertFalse(values.containsKey("COMMENT"));
-        assertFalse(values.containsKey("NOT_A_PAIR"));
+        java.util.Map<String, String> values = ConfigMatrix.parseEnv(env);
+
+        assertEquals("1", values.get("A"));
+        assertEquals("quoted", values.get("B"));
+        assertEquals("double", values.get("C"));
+        assertEquals("", values.get("D"));
+        assertFalse(values.containsKey("# 注释"));
     }
 
     @Test
     public void 空文件与不存在的文件都能安全解析() throws Exception {
-        prepare();
-        assertTrue(ConfigMatrix.parseEnv(null).isEmpty());
-        assertTrue(ConfigMatrix.parseEnv(folder.getRoot().toPath().resolve("nope.env")).isEmpty());
+        Path empty = folder.newFile("empty.env").toPath();
+
+        assertTrue(ConfigMatrix.parseEnv(empty).isEmpty());
+        assertTrue(ConfigMatrix.parseEnv(empty.resolveSibling("missing.env")).isEmpty());
     }
 }

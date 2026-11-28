@@ -329,4 +329,22 @@ public final class RunHistory {
             return isoTimestamp;
         }
     }
+
+    /**
+     * 记录里的结束时间是不是今天（上海时区）。
+     * <p>
+     * 按结束时间判断是有意的：定时任务可能跨零点，按开始时间算会把刚跑完的
+     * 记录显示成昨天。解析失败时返回 false，宁可少报一条也不要错报。
+     */
+    public static boolean isToday(String isoTimestamp) {
+        if (StrUtil.isBlank(isoTimestamp)) {
+            return false;
+        }
+        try {
+            return java.time.OffsetDateTime.parse(isoTimestamp.trim()).atZoneSameInstant(SHANGHAI)
+                    .toLocalDate().equals(LocalDate.now(SHANGHAI));
+        } catch (DateTimeParseException e) {
+            return false;
+        }
+    }
 }
