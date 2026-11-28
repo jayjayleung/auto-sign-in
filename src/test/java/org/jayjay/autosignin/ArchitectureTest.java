@@ -1,0 +1,264 @@
+package org.jayjay.autosignin;
+
+import org.junit.Assume;
+import org.junit.Test;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+/**
+ * 依赖方向守卫：把分层约束钉在测试里，而不是写在文档里靠自觉。
+ * <p>
+ * 规则是「某层不许依赖某层」。违反时失败信息会列出具体文件与被依赖的类，
+ * 便于判断该改代码还是该改规则。
+ * <p>
+ * 同时守住豁免清单自身的寿命：{@link #KNOWN_VIOLATIONS} 里每一项都必须仍然是真实违规，
+ * 修好之后不删这一项测试就会失败。这样豁免只减不增，不会慢慢腐化成永久例外。
+ * <p>
+ * 扫描的是源码文本而不是编译产物：这里要约束「谁引用谁」，
+ * class 文件里的常量池会把间接依赖也算进来，反而看不出真实意图。
+ */
+public class ArchitectureTest {
+
+    private static final String ROOT_PACKAGE = "org.jayjay.autosignin";
+
+    /** 分层规则：key 是被约束的包，value 是它不许依赖的包（含其子包）。 */
+    private static final Map<String, String[]> FORBIDDEN = new LinkedHashMap<String, String[]>();
+
+    static {
+        // 消息模型是叶子，不许反向认识任何实现细节。
+        FORBIDDEN.put(ROOT_PACKAGE + ".entity", new String[]{
+                ROOT_PACKAGE + ".task",
+                ROOT_PACKAGE + ".dashboard",
+                ROOT_PACKAGE + ".history",
+                ROOT_PACKAGE + ".util",
+                ROOT_PACKAGE + ".MainApplication",
+                ROOT_PACKAGE + ".StaleRunCheck"});
+        // 通用工具不认识业务：不依赖站点任务、看板、运行记录。
+        FORBIDDEN.put(ROOT_PACKAGE + ".util", new String[]{
+                ROOT_PACKAGE + ".task",
+                ROOT_PACKAGE + ".dashboard",
+                ROOT_PACKAGE + ".history"});
+        // 运行记录只依赖模型与渲染，不知道站点和看板。
+        FORBIDDEN.put(ROOT_PACKAGE + ".history", new String[]{
+                ROOT_PACKAGE + ".task",
+                ROOT_PACKAGE + ".dashboard"});
+        // 站点任务不认识看板和运行记录；站点产出通过 NotificationSection 往上走。
+        FORBIDDEN.put(ROOT_PACKAGE + ".task", new String[]{
+                ROOT_PACKAGE + ".dashboard",
+                ROOT_PACKAGE + ".history"});
+        // 看板只读模型与运行记录，不许认识站点实现（Phase 2 的目标，现有一处豁免）。
+        FORBIDDEN.put(ROOT_PACKAGE + ".dashboard", new String[]{
+                ROOT_PACKAGE + ".task"});
+    }
+
+    /**
+     * 已知违规：{相对源码根的路径, 它引用了的不该引用的包}。
+     * <p>
+     * 每一项都要注明原因与计划修复的阶段；修好后必须同时删掉这一项，
+     * 否则「豁免已过期」这条测试会失败。
+     */
+    private static final String[][] KNOWN_VIOLATIONS = {
+            // Phase 2 把锁定时长的计算挪回站点侧、快照里直接给文案后即可删除。
+            {"dashboard/InstanceState.java", ROOT_PACKAGE + ".task"}
+    };
+
+    @Test
+    public void 分层依赖方向不被违反() throws Exception {
+        List<String> violations = new ArrayList<String>();
+        for (Reference reference : scan(sourceRoot())) {
+            String[] forbidden = FORBIDDEN.get(reference.packageName);
+            if (forbidden == null || !matches(forbidden, reference.target)) {
+                continue;
+            }
+            if (isKnownViolation(reference)) {
+                continue;
+            }
+            violations.add(reference.file + " 引用了 " + reference.target
+                    + "（" + reference.packageName + " 不依赖 " + matched(forbidden, reference.target) + "）");
+        }
+        if (!violations.isEmpty()) {
+            fail("分层被打穿：\n  " + String.join("\n  ", violations));
+        }
+    }
+
+    @Test
+    public void 豁免清单里每一项都仍然是真实违规() throws Exception {
+        List<Reference> references = scan(sourceRoot());
+        List<String> stale = new ArrayList<String>();
+        for (String[] known : KNOWN_VIOLATIONS) {
+            boolean stillViolating = false;
+            for (Reference reference : references) {
+                if (endsWith(reference.file, known[0]) && matches(new String[]{known[1]}, reference.target)) {
+                    stillViolating = true;
+                    break;
+                }
+            }
+            if (!stillViolating) {
+                stale.add(known[0] + " 已不再引用 " + known[1] + "，请从 KNOWN_VIOLATIONS 删掉这一项");
+            }
+        }
+        if (!stale.isEmpty()) {
+            fail("豁免清单过期：\n  " + String.join("\n  ", stale));
+        }
+    }
+
+    @Test
+    public void 消息模型不带任何内部依赖() throws Exception {
+        List<String> dependencies = new ArrayList<String>();
+        for (Reference reference : scan(sourceRoot())) {
+            if (reference.packageName.equals(ROOT_PACKAGE + ".entity")) {
+                dependencies.add(reference.target);
+            }
+        }
+        assertTrue("entity 包应当没有任何内部依赖，实际引用了：" + dependencies, dependencies.isEmpty());
+    }
+
+    // ==================== 扫描 ====================
+
+    /** 一处内部引用：哪个文件、属于哪个包、引用了哪个全限定类名。 */
+    private static final class Reference {
+        private final String file;
+        private final String packageName;
+        private final String target;
+
+        private Reference(String file, String packageName, String target) {
+            this.file = file;
+            this.packageName = packageName;
+            this.target = target;
+        }
+    }
+
+    private static List<Reference> scan(Path root) throws IOException {
+        List<Path> files = new ArrayList<Path>();
+        try (java.util.stream.Stream<Path> stream = Files.walk(root)) {
+            stream.filter(path -> path.toString().endsWith(".java"))
+                    .filter(Files::isRegularFile)
+                    .forEach(files::add);
+        }
+        Collections.sort(files);
+        List<Reference> references = new ArrayList<Reference>();
+        for (Path file : files) {
+            String source = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String packageName = packageOf(source);
+            if (packageName == null) {
+                continue;
+            }
+            String relative = root.relativize(file).toString().replace('\\', '/');
+            for (String target : internalReferences(source, packageName)) {
+                references.add(new Reference(relative, packageName, target));
+            }
+        }
+        return references;
+    }
+
+    /**
+     * 源码里引用到的全部内部全限定类名，去重后按字典序返回。
+     * <p>
+     * 同时覆盖 import 和正文里的全限定写法：项目里有几处直接写了
+     * {@code org.jayjay.autosignin.history.RunHistory} 而没有 import，
+     * 只看 import 会漏掉。
+     */
+    private static List<String> internalReferences(String source, String ownPackage) {
+        List<String> references = new ArrayList<String>();
+        int from = 0;
+        while (true) {
+            int start = source.indexOf(ROOT_PACKAGE, from);
+            if (start < 0) {
+                break;
+            }
+            int end = start;
+            while (end < source.length() && (Character.isLetterOrDigit(source.charAt(end))
+                    || source.charAt(end) == '.' || source.charAt(end) == '_')) {
+                end++;
+            }
+            String reference = source.substring(start, end);
+            from = end > start ? end : start + ROOT_PACKAGE.length();
+            // 只保留「包.类」形态，并排除本包内的引用。
+            if (!looksLikeClass(reference) || reference.substring(0, reference.lastIndexOf('.')).equals(ownPackage)) {
+                continue;
+            }
+            if (!references.contains(reference)) {
+                references.add(reference);
+            }
+        }
+        Collections.sort(references);
+        return references;
+    }
+
+    /** 末段首字母大写视为类名；子包名一律小写，靠这一点区分。 */
+    private static boolean looksLikeClass(String reference) {
+        int lastDot = reference.lastIndexOf('.');
+        if (lastDot <= ROOT_PACKAGE.length()) {
+            return false;
+        }
+        String simpleName = reference.substring(lastDot + 1);
+        return !simpleName.isEmpty() && Character.isUpperCase(simpleName.charAt(0));
+    }
+
+    private static boolean matches(String[] forbidden, String reference) {
+        return matched(forbidden, reference) != null;
+    }
+
+    /** 命中时返回被违反的那条禁止项，未命中返回 null。 */
+    private static String matched(String[] forbidden, String reference) {
+        for (String candidate : forbidden) {
+            if (reference.startsWith(candidate + ".")) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isKnownViolation(Reference reference) {
+        for (String[] known : KNOWN_VIOLATIONS) {
+            if (endsWith(reference.file, known[0]) && matches(new String[]{known[1]}, reference.target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 豁免清单里写的是包内相对路径（{@code dashboard/InstanceState.java}），按后缀比对。 */
+    private static boolean endsWith(String file, String suffix) {
+        return file.equals(suffix) || file.endsWith("/" + suffix);
+    }
+
+    private static String packageOf(String source) {
+        Matcher matcher = Pattern.compile("(?m)^package\\s+([\\w.]+)\\s*;").matcher(source);
+        return matcher.find() ? matcher.group(1) : null;
+    }
+
+    /**
+     * 定位 main 源码目录。
+     * <p>
+     * 从模块目录跑测试时是 {@code src/main/java}，从仓库根跑时还要看子目录。
+     * 都找不到就跳过，避免在打包后的环境里误报（与 ComposeProfilesTest 的取舍一致）。
+     */
+    private static Path sourceRoot() {
+        Path[] candidates = {
+                Paths.get("src/main/java"),
+                Paths.get("..", "src/main/java")
+        };
+        for (Path candidate : candidates) {
+            if (Files.isDirectory(candidate.resolve("org/jayjay/autosignin"))) {
+                return candidate;
+            }
+        }
+        Assume.assumeTrue("找不到 main 源码目录，跳过依赖方向检查", false);
+        return candidates[0];
+    }
+}

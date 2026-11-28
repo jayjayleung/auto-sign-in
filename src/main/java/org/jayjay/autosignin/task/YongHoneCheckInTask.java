@@ -21,7 +21,6 @@ import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
-import org.junit.Test;
 
 import java.io.IOException;
 import java.net.URLDecoder;
@@ -64,11 +63,6 @@ public class YongHoneCheckInTask extends CheckInTask {
     @Override
     public NotificationSection buildNotificationSection() {
         return new NotificationSection("永洪签到", messageBlocks);
-    }
-
-    @Test
-    public void testRun() {
-        run();
     }
 
     @Override
