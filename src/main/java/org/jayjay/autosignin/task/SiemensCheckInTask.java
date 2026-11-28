@@ -104,13 +104,13 @@ public class SiemensCheckInTask extends CheckInTask {
     private static final Pattern COIN_IN_TEXT = Pattern.compile("(\\d+)\\s*西币");
 
     /** AI 助手不可用时的兜底文案，按天轮换。 */
-    private static final String[] POST_TITLES = {
+    static final String[] POST_TITLES = {
             "S7-1500 与 PROFINET 组网经验交流",
             "1500 做 PN 通讯的几个坑",
             "S7-1500 从站掉站处理分享",
             "1500 与变频器 PN 通讯调试小结",
     };
-    private static final String[] POST_BODIES = {
+    static final String[] POST_BODIES = {
             "最近在做一条线的 PN 组网，主站用 1516，带了十几个 ET200 和几个 G120。"
                     + "分享几点：设备名一定要在上线前统一规划，别现场临时起名；"
                     + "拓扑视图能对上实物会省很多排查时间；换端口或者换交换机后记得重新校验。"
@@ -124,13 +124,13 @@ public class SiemensCheckInTask extends CheckInTask {
                     + "能提前发现端口接错。设备名用 TIA 里的功能批量分配，比一个个点快很多。"
                     + "改完组态记得重新下载硬件，不然诊断信息会对不上。",
     };
-    private static final String[] STORY_TITLES = {
+    static final String[] STORY_TITLES = {
             "记一次夜班抢修",
             "第一次独立调试",
             "现场那根接错的网线",
             "通宵调变频的那晚",
     };
-    private static final String[] STORY_BODIES = {
+    static final String[] STORY_BODIES = {
             "刚入行那年跟着师傅做一个包装线的改造。晚上十点多产线突然全停，上位机全是通讯报警。"
                     + "师傅让我先看交换机的灯，果然有一个口在闪黄。顺着线查过去，是白天施工碰松的一根 PN 线。"
                     + "重新压好水晶头，重启从站就恢复了。那晚我记住了：先看物理层，别急着翻程序。",
@@ -144,7 +144,7 @@ public class SiemensCheckInTask extends CheckInTask {
                     + "最后发现是有一台设备的设备名和另一台重名，两台轮流上线。"
                     + "改完名字整个世界都安静了。回去路上天都亮了，但那次的教训一直记着。",
     };
-    private static final String[] ASK_TITLES = {
+    static final String[] ASK_TITLES = {
             "S7-1500 与第三方 PN 设备通讯超时",
             "1516 带 PN 从站偶发掉站",
             "S7-1500 组态里设备名如何批量分配",
@@ -158,7 +158,7 @@ public class SiemensCheckInTask extends CheckInTask {
             "S7-1500 与 S7-1200 做 PN 通讯配置要点",
             "1500 固件升级后组态报错怎么回退",
     };
-    private static final String[] ASK_BODIES = {
+    static final String[] ASK_BODIES = {
             "项目里用 1516 主站带一台第三方 PROFINET 设备，组态里能识别到设备，"
                     + "但在线诊断提示通讯超时。更新时间和看门狗都按手册设过，网线也换过。"
                     + "想请教一下这类情况一般先查哪些点？",
@@ -195,6 +195,8 @@ public class SiemensCheckInTask extends CheckInTask {
     private final SiemensCookieJar cookies = new SiemensCookieJar();
     /** HTTP 通道：请求装配、重定向跟随、会话 Cookie 都在这里。 */
     private final SiemensHttp http = new SiemensHttp(cookies, userAgent);
+    /** 文案生成：两条链路、熔断、去重、内置兜底，状态都在它自己手里。 */
+    private final SiemensCopywriter copywriter;
     private final Map<String, Long> lastSubmitAt = new HashMap<>();
     private final boolean dailyTasksByDefault;
 
@@ -254,6 +256,10 @@ public class SiemensCheckInTask extends CheckInTask {
         // 只有指向真实站点的实例才复用会话；测试用的本地假站点不落盘，避免相互串会话。
         this.sessionReuseEnabled = DEFAULT_SUPPORT_BASE_URL.equals(this.supportBaseUrl);
         this.aiClient = new AiClient(environment, "");
+        // 商城 token 的获取仍走本类的登录流程，通过函数注入给文案生成，
+        // 这样文案生成不必知道密码登录怎么走。
+        this.copywriter = new SiemensCopywriter(aiClient, http, stateDir(), environment,
+                this::mallAccessToken);
     }
 
     /** 用账号密码走一遍 ONEID 登录流程；成功返回 null，失败返回原因。 */
@@ -1210,292 +1216,75 @@ public class SiemensCheckInTask extends CheckInTask {
 
     // ==================== AI 生成 ====================
 
-    /** 生成内容并和上次发过的内容比对，太像就重写一次。AI 不可用时用内置文案兜底。 */
+        /**
+     * 生成「自己发起」的内容（发帖、故事帖、提问）。
+     * <p>
+     * 实现在 {@link SiemensCopywriter}；这里只负责把「生成失败」翻译成任务状态，
+     * 因为失败计数属于编排层，不该让文案生成反过来依赖任务对象。
+     */
     String generateUnique(String prompt, String kind) {
-        String previous = loadLastContent(kind);
-        String content = null;
-        try {
-            content = generateWithAi(prompt, previous);
-        } catch (RuntimeException e) {
-            // AI 侧网络抖动或超时不该让整条任务失败，标记后直接用兜底文案。
-            System.out.println("[西门子] AI 生成异常：" + e.getMessage() + "，改用内置文案");
-            aiUnavailable = true;
-            noteAiFailure();
+        SiemensCopywriter.Result result = copywriter.unique(prompt, kind);
+        if (result.failed()) {
+            lastTaskFailed = true;
         }
-        if (StrUtil.isBlank(content)) {
-            content = fallbackContent(kind);
-            if (StrUtil.isBlank(content)) {
-                lastTaskFailed = true;
-                return null;
-            }
-            System.out.println("[西门子] " + kind + " 使用内置文案");
-            rememberContent(kind, content);
-            return content;
-        }
-        if (StrUtil.isNotBlank(previous) && SiemensContentMatch.tooSimilar(content, previous)
-                && !aiExhausted()) {
-            System.out.println("[西门子] " + kind + "内容与上次过于接近，重写一次");
-            String retry = generateWithAi(prompt + "\n（务必换一个完全不同的开头和例子。）", previous);
-            if (StrUtil.isNotBlank(retry)) {
-                content = retry;
-            }
-        }
-        rememberContent(kind, content);
-        return content;
+        return result.content();
     }
 
-    /**
-     * 生成必须贴合原帖的内容（回帖、评论、回答）。
+        /**
+     * 生成必须贴合原帖的内容（回帖、评论、回答），没有兜底。
      * <p>
-     * 与 {@link #generateUnique} 的区别是**没有兜底**：拿不到原帖内容、AI 不可用、
-     * 或者生成结果和原文对不上时返回 null，由调用方跳过本次任务。
-     * 之前这类动作在 AI 失败时会退回通用文案，顶着「回复：xxx」的标题发一段
-     * 和原帖毫无关系的话，比少做一项任务糟糕得多。
-     *
-     * @param source 原帖/原答案的标题与正文，必须非空
-     * @param prompt 已包含原文的完整提示词
-     * @return 生成内容；不可用时返回 null
+     * 实现在 {@link SiemensCopywriter}，原因同上。
      */
     String generateRelated(String prompt, String kind, String source) {
-        if (StrUtil.isBlank(source)) {
-            System.out.println("[西门子] " + kind + " 缺少原文，跳过本次任务");
-            return null;
-        }
-        String previous = loadLastContent(kind);
-        String content = null;
-        try {
-            content = generateWithAi(prompt, previous);
-        } catch (RuntimeException e) {
-            System.out.println("[西门子] AI 生成异常：" + e.getMessage() + "，跳过本次 " + kind);
-            aiUnavailable = true;
-            noteAiFailure();
-        }
-        if (StrUtil.isBlank(content)) {
-            // 这里刻意不取 fallbackContent：通用文案和原帖无关，不能发出去。
-            System.out.println("[西门子] " + kind + " 没有可用内容，跳过本次任务");
+        SiemensCopywriter.Result result = copywriter.related(prompt, kind, source);
+        if (result.failed()) {
             lastTaskFailed = true;
-            return null;
         }
-        if (!SiemensContentMatch.mentionsSource(content, source)) {
-            // 重写也要先看熔断状态：接口已经放弃时再要一次只会白等一轮超时。
-            if (aiExhausted()) {
-                System.out.println("[西门子] 文案接口不可用，" + kind + " 不再重写，跳过本次任务");
-                lastTaskFailed = true;
-                return null;
-            }
-            System.out.println("[西门子] " + kind + " 内容与原帖关联太弱，重写一次");
-            String retry = generateWithAi(prompt + "\n（必须紧扣原文里提到的具体对象、现象或步骤，"
-                    + "不要写成泛泛而谈的通用建议。）", previous);
-            if (StrUtil.isNotBlank(retry) && SiemensContentMatch.mentionsSource(retry, source)) {
-                content = retry;
-            } else {
-                System.out.println("[西门子] " + kind + " 重写后仍与原帖脱节，跳过本次任务");
-                lastTaskFailed = true;
-                return null;
-            }
-        }
-        if (StrUtil.isNotBlank(previous) && SiemensContentMatch.tooSimilar(content, previous)
-                && !aiExhausted()) {
-            System.out.println("[西门子] " + kind + "内容与上次过于接近，重写一次");
-            String retry = generateWithAi(prompt + "\n（务必换一个完全不同的开头和例子。）", previous);
-            // 重写后必须再过一次相关性校验：去重那次可能改出一个跑题的内容。
-            if (StrUtil.isNotBlank(retry) && SiemensContentMatch.mentionsSource(retry, source)) {
-                content = retry;
-            } else if (StrUtil.isNotBlank(retry)) {
-                System.out.println("[西门子] " + kind + " 去重重写后与原帖脱节，保留原内容");
-            }
-        }
-        rememberContent(kind, content);
-        return content;
+        return result.content();
     }
 
-    /**
-     * 内置兜底文案，只在 AI 助手不可用时使用。
-     * 用「当天序号 + 账号哈希 + 第几次取用」选条目，避免多个账号同一天发出同样的内容。
-     * <p>
-     * 只覆盖「自己发起」的内容（发帖、故事帖、提问）：这些没有原帖可参照，
-     * 通用文案最多是平淡，不会答非所问。回帖、评论、回答三类必须贴着原帖写，
-     * 一律走 {@link #generateRelated}，这里不提供兜底。
-     */
-    String fallbackContent(String kind) {
-        if (kind == null) {
-            return null;
-        }
-        switch (kind) {
-            case "posttitle":
-                return pick(POST_TITLES, kind);
-            case "postbody":
-                return pick(POST_BODIES, kind);
-            case "storytitle":
-                return pick(STORY_TITLES, kind);
-            case "storybody":
-                return pick(STORY_BODIES, kind);
-            case "asktitle":
-                return pick(ASK_TITLES, kind);
-            case "askbody":
-                return pick(ASK_BODIES, kind);
-            default:
-                return null;
-        }
-    }
+    
 
-    private String pick(String[] pool, String kind) {
-        if (pool == null || pool.length == 0) {
-            return null;
-        }
-        Integer used = fallbackUses.get(kind);
-        int next = used == null ? 0 : used;
-        fallbackUses.put(kind, next + 1);
-        String username = environment == null ? null : environment.get(USERNAME_KEY);
-        // 用日期 + 账号完整哈希 + 取用次数共同定位，账号不同基本不会落到同一条。
-        int seed = LocalDate.now(SHANGHAI).getDayOfYear();
-        if (StrUtil.isNotBlank(username)) {
-            seed += Math.abs(username.trim().hashCode());
-        }
-        return pool[Math.abs(seed + next) % pool.length];
-    }
 
-    /** 每次请求带上当天日期和随机角度，避免连续几天生成雷同内容。 */
-    String generateWithAi(String prompt, String avoid) {
-        String varied = prompt + "\n（今天是 " + LocalDate.now(SHANGHAI) + "，请换一个与以往不同的角度和说法"
-                + (StrUtil.isBlank(avoid) ? "。" : "，不要与下面这段雷同：" + avoid + "。");
-        // 优先用外部 OpenAI 兼容接口：西门子商城 AI 对不少账号已要求二次验证，长期不可用。
-        // 熔断后跳过外部接口，直接走商城 AI 兜底，不再为死掉的网关反复等超时。
-        String external = aiGaveUp ? null : askExternalAiWithRetry(varied);
-        if (StrUtil.isNotBlank(external)) {
-            aiFailures = 0;
-            return external;
-        }
-        // 商城 AI 只是兜底，它登录失败过就别再试。这个标记只描述商城侧，
-        // 不能反过来挡住仍然可用的外部接口，否则一次兜底登录失败会让整轮任务全部放弃。
-        if (aiUnavailable) {
-            noteAiFailure();
-            return null;
-        }
-        String token = mallAccessToken();
-        if (StrUtil.isBlank(token)) {
-            aiUnavailable = true;
-            noteAiFailure();
-            return null;
-        }
-        String answer = askAi(token, varied);
-        if (StrUtil.isBlank(answer) && StrUtil.isNotBlank(avoid)) {
-            answer = askAi(token, prompt + "\n（今天是 " + LocalDate.now(SHANGHAI) + "，换个说法重新写一遍。）");
-        }
-        if (StrUtil.isBlank(answer)) {
-            // 商城 AI 有响应但拿不到正文，说明这套兜底也指望不上，后面不必再试。
-            aiUnavailable = true;
-            noteAiFailure();
-        } else {
-            aiFailures = 0;
-        }
-        return answer;
-    }
+    
 
-    /**
-     * 记一次「两条链路都没拿到内容」的失败，连续 {@link #AI_FAILURE_LIMIT} 次就熔断本轮。
-     * 熔断后不再调用外部接口，也不再去翻候选，避免每项任务都白等两轮超时。
-     */
-    private void noteAiFailure() {
-        aiFailures++;
-        if (aiFailures >= AI_FAILURE_LIMIT && !aiGaveUp) {
-            aiGaveUp = true;
-            System.out.println("[西门子] 文案接口连续 " + aiFailures + " 次失败，本轮不再生成文案");
-        }
-    }
+    
 
-    /**
-     * 调外部文案接口，主模型失败后换备用模型重试一次。
-     * <p>
-     * 三个容器在早上同一分钟内起跑，同时打同一个本地网关；主模型排队排在超时边缘时，
-     * 换一个更轻的备用模型往往能出结果，好过整项任务直接判失败。
-     * 失败计数交给 {@link #generateWithAi} 统一处理：两条链路（外部接口、商城 AI）都拿不到内容才算一次失败。
-     */
-    private String askExternalAiWithRetry(String prompt) {
-        if (!externalAiConfigured()) {
-            return null;
-        }
-        String primary = askExternalAi(prompt, false);
-        if (StrUtil.isNotBlank(primary)) {
-            return primary;
-        }
-        String retry = askExternalAi(prompt, true);
-        if (StrUtil.isNotBlank(retry)) {
-            System.out.println("[西门子] 主模型失败，备用模型生成成功");
-        }
-        return retry;
-    }
+    
 
-    /** 外部文案接口是否配置齐全；没配时不必按失败计数。 */
-    private boolean externalAiConfigured() {
-        return environment != null
-                && StrUtil.isNotBlank(environment.get("AI_BASE_URL"))
-                && StrUtil.isNotBlank(environment.get("AI_API_KEY"))
-                && StrUtil.isNotBlank(environment.get("AI_MODEL"));
-    }
+    
 
     /**
      * 本轮是否已经确定再也拿不到 AI 文案。
      * 调用方据此中止「逐个候选重试」的循环：没有文案时再换一个候选也只是白等。
      */
+    /** 本轮是否已确定拿不到 AI 文案。实现在 {@link SiemensCopywriter}。 */
     boolean aiExhausted() {
-        return aiGaveUp;
+        return copywriter.exhausted();
     }
 
     /**
-     * 调外部 OpenAI 兼容接口（AI_BASE_URL / AI_API_KEY / AI_MODEL 三项通用配置）。
-     * fallback 为 true 时改用 AI_FALLBACK_MODEL，未配置备用模型则仍用主模型再试一次。
-     * 未配置或调用失败时返回 null，由调用方继续降级。
+     * 直接走「两条链路」拿到一段文案，不套用去重与兜底逻辑。
      * <p>
-     * 请求构造与错误分类统一交给 {@link AiClient}：此前这里有一份精简复制，
-     * 与 {@link org.jayjay.autosignin.task.ContentBank} 里的另一份各自维护超时与重试，
-     * 改动一处很难同步到另外两处。
+     * 实现在 {@link SiemensCopywriter}；保留这个入口是因为调用方（以及测试）
+     * 需要单独验证「两条链路是否真的按顺序尝试」。
      */
-    private String askExternalAi(String prompt, boolean fallback) {
-        if (!externalAiConfigured() || aiClient == null) {
-            return null;
-        }
-        return aiClient.completeOrNull(null, prompt, fallback, 2000, AI_TIMEOUT_MILLIS, "西门子");
+    String generateWithAi(String prompt, String avoid) {
+        return copywriter.generateWithAi(prompt, avoid);
     }
 
-    private String askAi(String token, String prompt) {
-        JSONObject payload = JSONUtil.createObj();
-        payload.set("input", prompt);
-        payload.set("channel_is", true);
-        payload.set("internal", true);
-        // chatId 传空串时服务端会新建会话；传随机值会被判为会话失效。
-        payload.set("chatId", "");
-        payload.set("are", "");
-        payload.set("location", "");
-        payload.set("organization", "");
-        payload.set("username", "");
-        payload.set("category", "");
-        payload.set("no_rag", false);
-        payload.set("stream", false);
-        Map<String, String> headers = new LinkedHashMap<>();
-        headers.put("Accept", "application/json");
-        headers.put("Authorization", "Bearer " + token);
-        headers.put("Origin", "https://mall.siemens.com.cn");
-        headers.put("Referer", MALL_REFERER);
-        HttpResult result = post(AI_CHAT_URL, payload.toString(), "application/json;charset=UTF-8",
-                headers, AI_TIMEOUT_MILLIS);
-        JSONObject body = parseObject(result.body);
-        if (body == null) {
-            // 超时或网关异常：本次运行不再依赖 AI，后面直接用兜底文案。
-            System.out.println("[西门子] AI 助手 HTTP " + result.status + "，改用内置文案");
-            aiUnavailable = true;
-            return null;
-        }
-        String answer = body.getStr("Ans");
-        if (StrUtil.isBlank(answer)) {
-            System.out.println("[西门子] AI 助手没有返回内容：" + body.getStr("message"));
-            return null;
-        }
-        // 商城 AI 是带知识库检索的问答助手，答案尾部会附「本回复知识来源：西门子 AI 小西…」
-        // 和一串 [1] [2] 引用角标。直接发到论坛会明显像机器生成的引用格式，先清掉。
-        String cleaned = stripAiCitations(answer);
-        return StrUtil.isBlank(cleaned) ? null : cleaned;
+    /**
+     * 内置兜底文案；该类型没有兜底时返回 null。
+     * <p>
+     * 实现在 {@link SiemensCopywriter}：兜底文案与账号、日期相关，
+     * 归它自己管理比留在主类更合适。
+     */
+    String fallbackContent(String kind) {
+        return copywriter.fallbackContent(kind);
     }
+
+    
+
 
     /**
      * 去掉商城 AI 附带的引用痕迹：RAG 角标和「本回复知识来源」尾注。
@@ -1554,23 +1343,8 @@ public class SiemensCheckInTask extends CheckInTask {
         return cachedAiToken;
     }
 
-    private void rememberContent(String kind, String content) {
-        StateStore.of(stateDir()).writeAtomic(
-                stateDir().resolve("siemens-" + kind + ".txt"), content);
-    }
 
-    /** 取上次运行留下的内容，作为今天的对照。 */
-    private String loadLastContent(String kind) {
-        try {
-            Path file = stateDir().resolve("siemens-" + kind + ".txt");
-            if (Files.exists(file)) {
-                return new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
-            }
-        } catch (Exception e) {
-            // 读不到就当没有历史。
-        }
-        return null;
-    }
+    
 
     // ==================== 登录 ====================
 
