@@ -99,17 +99,6 @@ public class SiemensCheckInTask extends CheckInTask {
      * 只用来拦「明显跑题」的通用套话，阈值取很低，正常贴合主题的内容远高于它。
      */
     private static final double RELATED_THRESHOLD = 0.06;
-    /** 技术锚点：拉丁字母/数字组成的词，如 S7-1500、ET200SP、PROFINET、F07452、P0730。 */
-    private static final Pattern ANCHOR_PATTERN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9\\-\\+]*");
-    /**
-     * URL 及其片段。原帖正文里常带官网链接，其中的 https/www/siemens 会被当成技术锚点，
-     * 让「官网更新网址了」这类公告帖通过相关性校验，因此要先整段剔除。
-     */
-    private static final Pattern URL_PATTERN = Pattern.compile(
-            "(?i)\\b(?:https?|ftp)://\\S+|\\bwww\\.[\\w.\\-]+\\S*|\\b[\\w.\\-]+\\.(?:com|cn|net|org)(?:\\.cn)?\\b\\S*");
-    /** 锚点里的数字段，用来兼容「S7-1500」与「1500」这种简写。 */
-    private static final Pattern DIGIT_GROUP = Pattern.compile("\\d+");
-
     private static final Pattern FID_PATTERN = Pattern.compile("fId\\s*:\\s*\"([^\"]+)\"");
     private static final Pattern APP_ID_PATTERN = Pattern.compile("idaasAppId\\s*:\\s*\"([^\"]+)\"");
     private static final Pattern USER_ID_PATTERN = Pattern.compile("userId\\s*=\\s*(\\d+)");
@@ -1242,7 +1231,7 @@ public class SiemensCheckInTask extends CheckInTask {
             rememberContent(kind, content);
             return content;
         }
-        if (StrUtil.isNotBlank(previous) && similarity(content, previous) > DUPLICATE_THRESHOLD
+        if (StrUtil.isNotBlank(previous) && SiemensContentMatch.tooSimilar(content, previous)
                 && !aiExhausted()) {
             System.out.println("[西门子] " + kind + "内容与上次过于接近，重写一次");
             String retry = generateWithAi(prompt + "\n（务必换一个完全不同的开头和例子。）", previous);
@@ -1286,7 +1275,7 @@ public class SiemensCheckInTask extends CheckInTask {
             lastTaskFailed = true;
             return null;
         }
-        if (!mentionsSource(content, source)) {
+        if (!SiemensContentMatch.mentionsSource(content, source)) {
             // 重写也要先看熔断状态：接口已经放弃时再要一次只会白等一轮超时。
             if (aiExhausted()) {
                 System.out.println("[西门子] 文案接口不可用，" + kind + " 不再重写，跳过本次任务");
@@ -1296,7 +1285,7 @@ public class SiemensCheckInTask extends CheckInTask {
             System.out.println("[西门子] " + kind + " 内容与原帖关联太弱，重写一次");
             String retry = generateWithAi(prompt + "\n（必须紧扣原文里提到的具体对象、现象或步骤，"
                     + "不要写成泛泛而谈的通用建议。）", previous);
-            if (StrUtil.isNotBlank(retry) && mentionsSource(retry, source)) {
+            if (StrUtil.isNotBlank(retry) && SiemensContentMatch.mentionsSource(retry, source)) {
                 content = retry;
             } else {
                 System.out.println("[西门子] " + kind + " 重写后仍与原帖脱节，跳过本次任务");
@@ -1304,12 +1293,12 @@ public class SiemensCheckInTask extends CheckInTask {
                 return null;
             }
         }
-        if (StrUtil.isNotBlank(previous) && similarity(content, previous) > DUPLICATE_THRESHOLD
+        if (StrUtil.isNotBlank(previous) && SiemensContentMatch.tooSimilar(content, previous)
                 && !aiExhausted()) {
             System.out.println("[西门子] " + kind + "内容与上次过于接近，重写一次");
             String retry = generateWithAi(prompt + "\n（务必换一个完全不同的开头和例子。）", previous);
             // 重写后必须再过一次相关性校验：去重那次可能改出一个跑题的内容。
-            if (StrUtil.isNotBlank(retry) && mentionsSource(retry, source)) {
+            if (StrUtil.isNotBlank(retry) && SiemensContentMatch.mentionsSource(retry, source)) {
                 content = retry;
             } else if (StrUtil.isNotBlank(retry)) {
                 System.out.println("[西门子] " + kind + " 去重重写后与原帖脱节，保留原内容");
@@ -1317,95 +1306,6 @@ public class SiemensCheckInTask extends CheckInTask {
         }
         rememberContent(kind, content);
         return content;
-    }
-
-    /**
-     * 判断生成内容是否真的在讲原文那件事。
-     * <p>
-     * 两级判据，宁可放过也不误杀：
-     * <ol>
-     * <li>原文里带型号、报警码、参数名这类**技术锚点**（S7-1500、V90、ET200SP、F07452、
-     * PROFINET 等）时，只要求生成内容命中其中任意一个。回帖和回答几乎必然会引用，
-     * 而一段跑题的通用建议不会出现这些词。</li>
-     * <li>原文是纯口语描述、提不出锚点时，退回字符二元组重合度，且阈值取很低。</li>
-     * </ol>
-     */
-    static boolean mentionsSource(String content, String source) {
-        if (StrUtil.isBlank(content) || StrUtil.isBlank(source)) {
-            return false;
-        }
-        if (sharesTechnicalAnchor(content, source)) {
-            return true;
-        }
-        Set<String> sourcePairs = bigrams(source);
-        Set<String> contentPairs = bigrams(content);
-        if (sourcePairs.isEmpty() || contentPairs.isEmpty()) {
-            return false;
-        }
-        int hit = 0;
-        for (String pair : contentPairs) {
-            if (sourcePairs.contains(pair)) {
-                hit++;
-            }
-        }
-        return (double) hit / contentPairs.size() >= RELATED_THRESHOLD;
-    }
-
-    /** 生成内容里是否出现了原文提到的型号、报警码等技术词，命中任意一个就算相关。 */
-    static boolean sharesTechnicalAnchor(String content, String source) {
-        List<String> anchors = technicalAnchors(source);
-        if (anchors.isEmpty()) {
-            return false;
-        }
-        String lower = content.toLowerCase();
-        for (String anchor : anchors) {
-            if (lower.contains(anchor.toLowerCase())) {
-                return true;
-            }
-        }
-        // 「S7-1500」在原文里，回复只写「1500」也算命中，按型号尾部的数字再比一次。
-        for (String anchor : anchors) {
-            Matcher digits = DIGIT_GROUP.matcher(anchor);
-            while (digits.find()) {
-                if (digits.group().length() >= 3 && lower.contains(digits.group())) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /**
-     * 从原文里提取技术锚点：型号、报警码、参数名、英文缩写。
-     * 纯中文的叙述提不出锚点，由二元组判据兜底。
-     */
-    static List<String> technicalAnchors(String text) {
-        List<String> anchors = new ArrayList<>();
-        if (StrUtil.isBlank(text)) {
-            return anchors;
-        }
-        // 先把 URL 整段剔掉，否则链接里的 https/www/siemens 会被当成技术线索。
-        Matcher matcher = ANCHOR_PATTERN.matcher(URL_PATTERN.matcher(text).replaceAll(" "));
-        while (matcher.find()) {
-            String token = matcher.group();
-            // 必须带英文字母：纯数字（数量、年份）区分度太低，会把无关内容误判成相关。
-            if (token.length() < 3 || !token.matches(".*[A-Za-z].*")) {
-                continue;
-            }
-            if (!anchors.contains(token)) {
-                anchors.add(token);
-            }
-        }
-        return anchors;
-    }
-
-    static Set<String> bigrams(String text) {
-        String cleaned = text.replaceAll("[\\s\\p{Punct}，。！？、；：“”（）【】《》]", "");
-        Set<String> pairs = new HashSet<>();
-        for (int i = 0; i + 2 <= cleaned.length(); i++) {
-            pairs.add(cleaned.substring(i, i + 2));
-        }
-        return pairs;
     }
 
     /**
@@ -1669,32 +1569,6 @@ public class SiemensCheckInTask extends CheckInTask {
             // 读不到就当没有历史。
         }
         return null;
-    }
-
-    /** 粗略比较两段文字的相似度，只用来判断是否几乎一样。 */
-    static double similarity(String left, String right) {
-        if (StrUtil.isBlank(left) || StrUtil.isBlank(right)) {
-            return 0;
-        }
-        Set<String> a = shingles(left);
-        Set<String> b = shingles(right);
-        if (a.isEmpty() || b.isEmpty()) {
-            return 0;
-        }
-        Set<String> intersection = new HashSet<>(a);
-        intersection.retainAll(b);
-        Set<String> union = new HashSet<>(a);
-        union.addAll(b);
-        return union.isEmpty() ? 0 : (double) intersection.size() / union.size();
-    }
-
-    static Set<String> shingles(String text) {
-        String cleaned = text.replaceAll("\\s+", "");
-        Set<String> set = new HashSet<>();
-        for (int i = 0; i + 3 <= cleaned.length(); i++) {
-            set.add(cleaned.substring(i, i + 3));
-        }
-        return set;
     }
 
     // ==================== 登录 ====================

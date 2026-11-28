@@ -258,9 +258,9 @@ public class SiemensCheckInTaskTest {
         String second = "老项目升级选S7-1500更稳妥，S7-300已列入退市计划，备件会逐步收紧！";
         String different = "先把DP网络保留，用CM1542-5做过渡，再按工位逐个换成PN从站。";
 
-        assertTrue(SiemensCheckInTask.similarity(first, second) > 0.8);
-        assertTrue(SiemensCheckInTask.similarity(first, different) < 0.3);
-        assertEquals(0.0, SiemensCheckInTask.similarity(null, first), 0.001);
+        assertTrue(SiemensContentMatch.similarity(first, second) > 0.8);
+        assertTrue(SiemensContentMatch.similarity(first, different) < 0.3);
+        assertEquals(0.0, SiemensContentMatch.similarity(null, first), 0.001);
     }
 
     @Test
@@ -1015,36 +1015,36 @@ public class SiemensCheckInTaskTest {
     public void rejectsRepliesThatDriftAwayFromTheOriginalPost() {
         String post = "1516 带 ET200SP 从站，运行几小时后偶发掉站，诊断缓冲区报 F07452。";
         // 贴着原帖、引用了型号和报警码的回帖要放行。
-        assertTrue(SiemensCheckInTask.mentionsSource(
+        assertTrue(SiemensContentMatch.mentionsSource(
                 "F07452 一般先看站点的更新时间设置，ET200SP 站多时别调得太短。", post));
         // 只写型号简写也算命中。
-        assertTrue(SiemensCheckInTask.mentionsSource("我们那条线的 1516 也这么调过。", post));
+        assertTrue(SiemensContentMatch.mentionsSource("我们那条线的 1516 也这么调过。", post));
         // 和原帖毫无关系的通用建议必须拦下。
-        assertFalse(SiemensCheckInTask.mentionsSource(
+        assertFalse(SiemensContentMatch.mentionsSource(
                 "这个思路挺实用的，现场调试时确实能少走弯路。", post));
-        assertFalse(SiemensCheckInTask.mentionsSource("感谢分享，参考价值很大。", post));
+        assertFalse(SiemensContentMatch.mentionsSource("感谢分享，参考价值很大。", post));
 
         // 纯中文、没有技术锚点时退回字符重合度判断。
         String chinese = "产线停机后上位机全是通讯报警，顺着线查过去是施工碰松的网线。";
-        assertTrue(SiemensCheckInTask.mentionsSource(
+        assertTrue(SiemensContentMatch.mentionsSource(
                 "顺着线查过去这个做法对，通讯报警先查物理层。", chinese));
-        assertFalse(SiemensCheckInTask.mentionsSource(
+        assertFalse(SiemensContentMatch.mentionsSource(
                 "建议先算一下 IO 点数的增长余量，别只按现在的需求配。", chinese));
 
-        assertFalse(SiemensCheckInTask.mentionsSource(null, post));
-        assertFalse(SiemensCheckInTask.mentionsSource("随便一句话", null));
+        assertFalse(SiemensContentMatch.mentionsSource(null, post));
+        assertFalse(SiemensContentMatch.mentionsSource("随便一句话", null));
     }
 
     @Test
     public void extractsTechnicalAnchorsFromPostText() {
-        List<String> anchors = SiemensCheckInTask.technicalAnchors(
+        List<String> anchors = SiemensContentMatch.technicalAnchors(
                 "S7-1500 通过 PROFINET 读 V90 参数，报 F07452，用 TIA 查诊断缓冲区。");
         assertTrue(anchors.contains("S7-1500"));
         assertTrue(anchors.contains("PROFINET"));
         assertTrue(anchors.contains("V90"));
         assertTrue(anchors.contains("F07452"));
         // 纯数字不该被当成锚点，否则任何内容都能命中。
-        assertFalse(SiemensCheckInTask.technicalAnchors("一共 15 个从站，跑了 3 小时").contains("15"));
+        assertFalse(SiemensContentMatch.technicalAnchors("一共 15 个从站，跑了 3 小时").contains("15"));
     }
 
     @Test
@@ -1133,10 +1133,10 @@ public class SiemensCheckInTaskTest {
     @Test
     public void urlsDoNotCountAsTechnicalAnchors() {
         // 链接里的 https/www/siemens 若被当成锚点，任何带链接的公告帖都会判成技术帖。
-        assertTrue(SiemensCheckInTask.technicalAnchors(
+        assertTrue(SiemensContentMatch.technicalAnchors(
                 "见 https://www.ad.siemens.com.cn/abc.html 页面").isEmpty());
         // 真正的型号仍然能提取出来。
-        assertFalse(SiemensCheckInTask.technicalAnchors(
+        assertFalse(SiemensContentMatch.technicalAnchors(
                 "见 https://www.ad.siemens.com.cn/abc.html 的 S7-1500 说明").isEmpty());
     }
 

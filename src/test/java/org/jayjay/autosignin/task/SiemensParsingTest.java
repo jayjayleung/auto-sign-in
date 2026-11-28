@@ -129,33 +129,33 @@ public class SiemensParsingTest {
 
     @Test
     public void 完全相同的文本相似度为1() {
-        assertEquals(1.0, SiemensCheckInTask.similarity("今天调试了 S7-1500 的通讯", "今天调试了 S7-1500 的通讯"), 0.001);
+        assertEquals(1.0, SiemensContentMatch.similarity("今天调试了 S7-1500 的通讯", "今天调试了 S7-1500 的通讯"), 0.001);
     }
 
     @Test
     public void 完全不同的文本相似度接近0() {
-        double score = SiemensCheckInTask.similarity("变频器报警排查", "组态软件安装步骤");
+        double score = SiemensContentMatch.similarity("变频器报警排查", "组态软件安装步骤");
         assertTrue("不相关内容不该被判重复，实际 " + score, score < 0.3);
     }
 
     @Test
     public void 相似度对空文本返回零() {
-        assertEquals(0.0, SiemensCheckInTask.similarity("", "有内容"), 0.001);
-        assertEquals(0.0, SiemensCheckInTask.similarity("有内容", ""), 0.001);
-        assertEquals(0.0, SiemensCheckInTask.similarity(null, null), 0.001);
+        assertEquals(0.0, SiemensContentMatch.similarity("", "有内容"), 0.001);
+        assertEquals(0.0, SiemensContentMatch.similarity("有内容", ""), 0.001);
+        assertEquals(0.0, SiemensContentMatch.similarity(null, null), 0.001);
     }
 
     @Test
     public void 相似度忽略空白差异() {
         // 相似度按「去空白后的三字切片」算，标点仍参与比较。
-        double score = SiemensCheckInTask.similarity("S7-1500 通讯 超时", "S7-1500通讯超时");
+        double score = SiemensContentMatch.similarity("S7-1500 通讯 超时", "S7-1500通讯超时");
 
         assertEquals("只差空白的内容应判为完全相同", 1.0, score, 0.001);
     }
 
     @Test
     public void 标点差异会降低相似度但不至于判为无关() {
-        double score = SiemensCheckInTask.similarity("S7-1500, 通讯 超时!", "S7-1500 通讯 超时");
+        double score = SiemensContentMatch.similarity("S7-1500, 通讯 超时!", "S7-1500 通讯 超时");
 
         assertTrue("标点打断了部分切片，实际 " + score, score > 0.5);
         assertTrue(score < 1.0);
@@ -163,7 +163,7 @@ public class SiemensParsingTest {
 
     @Test
     public void 二元组按两字切片并忽略中文标点() {
-        Set<String> pairs = SiemensCheckInTask.bigrams("调试，通讯");
+        Set<String> pairs = SiemensContentMatch.bigrams("调试，通讯");
 
         assertEquals("中文逗号被清掉后只剩这三个两字切片", 3, pairs.size());
         assertTrue(pairs.contains("调试"));
@@ -173,7 +173,7 @@ public class SiemensParsingTest {
 
     @Test
     public void 三元组切分忽略空白() {
-        Set<String> shingles = SiemensCheckInTask.shingles("abc def");
+        Set<String> shingles = SiemensContentMatch.shingles("abc def");
 
         assertTrue("空白会被去掉，abc 与 def 拼在一起", shingles.contains("abc"));
         assertTrue(shingles.contains("cde"));
@@ -183,7 +183,7 @@ public class SiemensParsingTest {
 
     @Test
     public void 从原文提取技术锚点() {
-        List<String> anchors = SiemensCheckInTask.technicalAnchors(
+        List<String> anchors = SiemensContentMatch.technicalAnchors(
                 "S7-1500 通过 PROFINET 连接 ET200SP，报错 F07452");
 
         assertTrue("型号要能提出来", anchors.stream().anyMatch(a -> a.contains("1500")));
@@ -193,7 +193,7 @@ public class SiemensParsingTest {
 
     @Test
     public void 技术锚点不含纯中文() {
-        List<String> anchors = SiemensCheckInTask.technicalAnchors("这是一段纯中文描述");
+        List<String> anchors = SiemensContentMatch.technicalAnchors("这是一段纯中文描述");
 
         assertTrue("中文词不是技术锚点", anchors.isEmpty());
     }
@@ -202,16 +202,16 @@ public class SiemensParsingTest {
     public void 回帖必须提到原文的技术锚点() {
         String source = "S7-1500 通过 PROFINET 连 ET200SP 时报 F07452";
 
-        assertTrue(SiemensCheckInTask.sharesTechnicalAnchor(
+        assertTrue(SiemensContentMatch.sharesTechnicalAnchor(
                 "可以查一下 1500 的 PROFINET 诊断记录，F07452 一般是站地址冲突", source));
         assertFalse("通篇套话、一个技术词都没有的不算贴合",
-                SiemensCheckInTask.sharesTechnicalAnchor("建议联系厂家技术支持", source));
+                SiemensContentMatch.sharesTechnicalAnchor("建议联系厂家技术支持", source));
     }
 
     @Test
     public void 原文没有技术锚点时不做锚点校验() {
         assertFalse("原文是纯中文，没有可比对的锚点",
-                SiemensCheckInTask.sharesTechnicalAnchor("随便什么回复", "纯中文的原帖内容"));
+                SiemensContentMatch.sharesTechnicalAnchor("随便什么回复", "纯中文的原帖内容"));
     }
 
     private static JSONObject obj(String body) {
