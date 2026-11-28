@@ -1,5 +1,6 @@
 package org.jayjay.autosignin;
 
+import org.jayjay.autosignin.config.Options;
 import org.jayjay.autosignin.config.OptionSpec;
 import org.jayjay.autosignin.entity.NotificationSection;
 import org.jayjay.autosignin.entity.SiteResult;
@@ -11,6 +12,8 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.util.Arrays;
+import java.util.ArrayList;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
@@ -176,5 +179,85 @@ public class MainApplicationTest {
 
         assertNotNull(section);
         assertEquals("墨天轮签到", section.getTitle());
+    }
+
+    // ==================== 单站点超时 ====================
+
+    /** 卡住不返回的任务，用来验证超时会放弃等待而不是一直等。 */
+    private static final class StuckTask extends MoDbCheckInTask {
+        @Override
+        public CheckInTask run() {
+            try {
+                Thread.sleep(60000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return this;
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void 站点超时后放弃等待并标记失败() {
+        SiteModule site = new FakeSite("modb", "墨天轮签到", new StuckTask());
+
+        long started = System.currentTimeMillis();
+        NotificationSection section = MainApplication.runSiteWithTimeout(
+                site, java.time.Duration.ofMillis(300));
+        long elapsed = System.currentTimeMillis() - started;
+
+        assertTrue("必须真的放弃等待，实际耗时 " + elapsed + "ms", elapsed < 5000);
+        assertTrue(section.hasContent());
+        assertEquals("墨天轮签到", section.getTitle());
+        assertTrue("文案要说清是超时而非普通失败",
+                section.getBlocks().get(0).toPlainText().contains("超时"));
+        assertEquals("超时要按失败上报，让人知道今天没跑成", SiteResult.FAILED, section.getResult());
+    }
+
+    @Test(timeout = 10000)
+    public void 超时不影响后续站点继续执行() {
+        // 模拟一轮里「先卡住一个站点、再跑一个正常站点」。
+        List<SiteModule> sites = Arrays.asList(
+                new FakeSite("modb", "墨天轮签到", new StuckTask()),
+                new FakeSite("tidb", "TiDB 签到", new MoDbCheckInTask() {
+                    @Override
+                    public CheckInTask run() {
+                        markSkipped();
+                        return this;
+                    }
+                }));
+
+        List<NotificationSection> sections = new ArrayList<NotificationSection>();
+        for (SiteModule site : sites) {
+            sections.add(MainApplication.runSiteWithTimeout(site, java.time.Duration.ofMillis(300)));
+        }
+
+        assertEquals(2, sections.size());
+        assertTrue("第一个站点超时", sections.get(0).getBlocks().get(0).toPlainText().contains("超时"));
+        assertEquals("第二个站点照常跑完，不受前一个超时影响",
+                SiteResult.SKIPPED, sections.get(1).getResult());
+    }
+
+    @Test(timeout = 10000)
+    public void 超时为零表示不限时() {
+        SiteModule site = new FakeSite("modb", "墨天轮签到", new MoDbCheckInTask() {
+            @Override
+            public CheckInTask run() {
+                markSkipped();
+                return this;
+            }
+        });
+
+        NotificationSection section = MainApplication.runSite(site, 0);
+
+        assertEquals(SiteResult.SKIPPED, section.getResult());
+    }
+
+    @Test
+    public void 超时配置读取默认值() {
+        // 留空时用默认 25 分钟；显式写 0 表示不限。
+        assertEquals(25, Options.empty().integer(MainApplication.SITE_TIMEOUT_KEY, 25));
+        assertEquals(10, Options.of(java.util.Collections.singletonMap(
+                MainApplication.SITE_TIMEOUT_KEY, "10"))
+                .integer(MainApplication.SITE_TIMEOUT_KEY, 25));
     }
 }

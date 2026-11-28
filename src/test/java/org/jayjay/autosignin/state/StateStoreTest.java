@@ -231,4 +231,103 @@ public class StateStoreTest {
         Path root = folder.newFolder("state").toPath();
         assertEquals(0L, StateStore.modifiedMillis(root.resolve("nope.txt")));
     }
+
+    // ==================== 运行锁 ====================
+
+    @Test
+    public void 首次取锁成功() throws Exception {
+        StateStore store = StateStore.of(folder.newFolder("state").toPath());
+
+        StateStore.RunLock lock = store.tryLock();
+        try {
+            assertTrue(lock.acquired());
+            assertFalse(lock.heldByOther());
+            assertNotNull(lock.file());
+            assertTrue(java.nio.file.Files.isRegularFile(lock.file()));
+        } finally {
+            lock.release();
+        }
+    }
+
+    @Test
+    public void 同一进程重复取锁会被拒绝() throws Exception {
+        StateStore store = StateStore.of(folder.newFolder("state").toPath());
+        StateStore.RunLock first = store.tryLock();
+        assertTrue(first.acquired());
+        try {
+            // 文件锁是进程级的：同进程再开一个句柄也拿不到。
+            StateStore.RunLock second = store.tryLock();
+            try {
+                assertFalse("上一轮还在跑时，新一轮必须拿不到锁", second.acquired());
+                assertTrue(second.heldByOther());
+            } finally {
+                second.release();
+            }
+        } finally {
+            first.release();
+        }
+    }
+
+    @Test
+    public void 释放后可以重新取锁() throws Exception {
+        StateStore store = StateStore.of(folder.newFolder("state").toPath());
+        StateStore.RunLock first = store.tryLock();
+        first.release();
+
+        StateStore.RunLock second = store.tryLock();
+        try {
+            assertTrue("释放后下一轮应能接管", second.acquired());
+        } finally {
+            second.release();
+        }
+    }
+
+    @Test
+    public void 锁文件里写了占用进程号() throws Exception {
+        StateStore store = StateStore.of(folder.newFolder("state").toPath());
+        StateStore.RunLock lock = store.tryLock();
+        try {
+            String content = StateStore.readText(lock.file());
+            assertTrue("出问题时要能从文件看出是谁占着，实际：" + content,
+                    content.contains("pid="));
+        } finally {
+            lock.release();
+        }
+    }
+
+    @Test
+    public void 根目录为空时不阻塞运行() {
+        StateStore.RunLock lock = StateStore.of(null).tryLock();
+        try {
+            assertTrue("没有状态目录就不做互斥，不该拦住运行", lock.acquired());
+            assertFalse(lock.heldByOther());
+        } finally {
+            lock.release();
+        }
+    }
+
+    @Test
+    public void 关闭句柄等价于释放() throws Exception {
+        StateStore store = StateStore.of(folder.newFolder("state").toPath());
+
+        try (StateStore.RunLock lock = store.tryLock()) {
+            assertTrue(lock.acquired());
+        }
+
+        StateStore.RunLock again = store.tryLock();
+        try {
+            assertTrue(again.acquired());
+        } finally {
+            again.release();
+        }
+    }
+
+    @Test
+    public void 重复释放不会抛异常() throws Exception {
+        StateStore store = StateStore.of(folder.newFolder("state").toPath());
+        StateStore.RunLock lock = store.tryLock();
+
+        lock.release();
+        lock.release();
+    }
 }

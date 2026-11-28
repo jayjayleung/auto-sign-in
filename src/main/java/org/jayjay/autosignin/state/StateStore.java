@@ -252,4 +252,128 @@ public final class StateStore {
             return 0L;
         }
     }
+
+    // ==================== 单实例互斥 ====================
+
+    /** 运行锁文件名。放在状态根目录，与站点文件区分开。 */
+    static final String LOCK_NAME = ".run.lock";
+
+    /**
+     * 尝试取得「本实例正在跑」的独占锁。
+     * <p>
+     * 为什么需要它：定时任务按 cron 触发，上一轮如果因为站点卡住或文案网关慢而超过间隔，
+     * 下一轮会和它同时跑，两轮都去写同一批状态文件、都去发帖，轻则重复提交被站点判刷量，
+     * 重则把内容库台账写乱。
+     * <p>
+     * 锁由操作系统维护：进程退出（包括被 kill）时自动释放，不会留下需要人工清理的死锁。
+     * 拿不到锁时返回一个不可用的句柄，调用方据此决定退出还是继续。
+     *
+     * @return 锁句柄；{@code acquired()} 为 false 表示已有实例在跑
+     */
+    public RunLock tryLock() {
+        Path file = root == null ? null : root.resolve(LOCK_NAME);
+        if (file == null) {
+            return RunLock.notNeeded();
+        }
+        try {
+            Files.createDirectories(root);
+            java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
+                    file, java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.WRITE);
+            java.nio.channels.FileLock lock;
+            try {
+                lock = channel.tryLock();
+            } catch (java.nio.channels.OverlappingFileLockException e) {
+                // 同一个 JVM 里已经有一个句柄持有这把锁。生产环境不会同时跑两轮，
+                // 但测试和「进程内重入」都会走到这里，语义应当和「被别人占着」一致。
+                channel.close();
+                return RunLock.heldByOther(file);
+            }
+            if (lock == null) {
+                channel.close();
+                return RunLock.heldByOther(file);
+            }
+            // 写上当前进程信息，出问题时能从文件看出是谁占着。
+            String owner = "pid=" + ProcessHandle.current().pid() + "\n";
+            channel.write(java.nio.ByteBuffer.wrap(owner.getBytes(StandardCharsets.UTF_8)));
+            channel.force(true);
+            return RunLock.acquired(channel, lock, file);
+        } catch (Exception e) {
+            // 锁文件打不开（权限、只读文件系统）时不该阻止整轮运行：
+            // 互斥是「更好」，不是「必须有」。如实打日志后继续。
+            System.out.println("[运行锁] 无法建立互斥（" + e.getMessage() + "），本轮继续运行");
+            return RunLock.notNeeded();
+        }
+    }
+
+    /**
+     * 运行锁句柄。用完必须 {@link #release()}，否则要等进程退出才释放。
+     */
+    public static final class RunLock implements AutoCloseable {
+        private final java.nio.channels.FileChannel channel;
+        private final java.nio.channels.FileLock lock;
+        private final Path file;
+        private final boolean acquired;
+        private final boolean needed;
+
+        private RunLock(java.nio.channels.FileChannel channel, java.nio.channels.FileLock lock,
+                        Path file, boolean acquired, boolean needed) {
+            this.channel = channel;
+            this.lock = lock;
+            this.file = file;
+            this.acquired = acquired;
+            this.needed = needed;
+        }
+
+        static RunLock acquired(java.nio.channels.FileChannel channel,
+                                java.nio.channels.FileLock lock, Path file) {
+            return new RunLock(channel, lock, file, true, true);
+        }
+
+        static RunLock heldByOther(Path file) {
+            return new RunLock(null, null, file, false, true);
+        }
+
+        static RunLock notNeeded() {
+            return new RunLock(null, null, null, true, false);
+        }
+
+        /** 是否拿到了锁（或本来就不需要锁）。 */
+        public boolean acquired() {
+            return acquired;
+        }
+
+        /** 锁文件路径，日志里用；不需要锁时为 null。 */
+        public Path file() {
+            return file;
+        }
+
+        /** 是否是「被别的实例占着」这种情况。 */
+        public boolean heldByOther() {
+            return needed && !acquired;
+        }
+
+        @Override
+        public void close() {
+            release();
+        }
+
+        /** 释放锁。重复调用安全。 */
+        public void release() {
+            try {
+                if (lock != null && lock.isValid()) {
+                    lock.release();
+                }
+            } catch (Exception ignored) {
+                // 释放失败不影响退出，进程结束时 OS 会收走。
+            }
+            try {
+                if (channel != null && channel.isOpen()) {
+                    channel.close();
+                }
+            } catch (Exception ignored) {
+                // 同上。
+            }
+        }
+    }
 }
