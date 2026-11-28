@@ -121,7 +121,7 @@ public class WatchaReviewTest {
         }
         assertNotNull("应该能找到带小标题和加粗的计划", decorated);
         List<String> paragraphs = paragraphsFor(decorated);
-        JSONObject doc = WatchaCheckInTask.reviewDocument("我的小标题", paragraphs, decorated, "可灵");
+        JSONObject doc = WatchaDocuments.review("我的小标题", paragraphs, decorated, "可灵");
         JSONArray blocks = doc.getJSONArray("content");
         assertEquals("doc", doc.getStr("type"));
         assertEquals(paragraphs.size() + 1, blocks.size());
@@ -154,7 +154,7 @@ public class WatchaReviewTest {
             }
         }
         assertNotNull("应该能找到带引用的计划", quoted);
-        JSONObject doc = WatchaCheckInTask.reviewDocument("", paragraphsFor(quoted), quoted, "可灵");
+        JSONObject doc = WatchaDocuments.review("", paragraphsFor(quoted), quoted, "可灵");
         JSONArray blocks = doc.getJSONArray("content");
         assertEquals(quoted.paragraphs, blocks.size());
         JSONObject last = blocks.getJSONObject(blocks.size() - 1);
@@ -173,7 +173,7 @@ public class WatchaReviewTest {
             }
         }
         assertNotNull(plain);
-        JSONObject doc = WatchaCheckInTask.reviewDocument("", paragraphsFor(plain), plain, "可灵");
+        JSONObject doc = WatchaDocuments.review("", paragraphsFor(plain), plain, "可灵");
         JSONArray blocks = doc.getJSONArray("content");
         assertEquals(1, blocks.size());
         assertEquals("paragraph", blocks.getJSONObject(0).getStr("type"));
@@ -210,7 +210,7 @@ public class WatchaReviewTest {
 
     @Test
     public void replyDocumentIsSingleParagraph() {
-        JSONObject doc = WatchaCheckInTask.replyDocument("旧模板那步我也卡了一下");
+        JSONObject doc = WatchaDocuments.reply("旧模板那步我也卡了一下");
         assertEquals("doc", doc.getStr("type"));
         JSONArray blocks = doc.getJSONArray("content");
         assertEquals(1, blocks.size());
@@ -221,7 +221,7 @@ public class WatchaReviewTest {
 
     @Test
     public void paragraphWithBoldFallsBackWhenNameMissing() {
-        JSONObject paragraph = WatchaCheckInTask.paragraphWithBold("完全没有提到那个名字", "可灵");
+        JSONObject paragraph = WatchaDocuments.paragraphWithBold("完全没有提到那个名字", "可灵");
         JSONArray content = paragraph.getJSONArray("content");
         assertEquals(1, content.size());
         assertEquals("完全没有提到那个名字", content.getJSONObject(0).getStr("text"));
