@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.util.Clock;
 import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
@@ -29,6 +30,29 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 
+/**
+ * 观猹任务中心：签到、任务领奖、猹评、讨论帖。
+ * <p>
+ * 站点的写操作有多条独立链路，安全阀各不相同：
+ * 猹评有台账与 strikes 计数、被折叠就自动停手；发帖要求正文过校验；回评按概率偶发。
+ * 这些都留在本类，是因为它们共享同一套「今天做过什么」的判断。
+ * <p>
+ * 这个类有 80 多个方法，按职责分段（行号会漂移，用编辑器搜索分区标题）：
+ * <pre>
+ *   会话          建立会话：浏览器模式或纯 HTTP
+ *   签到主流程    run / doRun：登录 → 签到 → 任务 → 上报
+ *   签到与上报    performCheckIn / reportGuazi
+ *   任务与领奖    拉取进度、逐个领取、瓜子统计
+ *   猹评          挑产品 → 采集事实 → 成稿 → 配图 → 提交记账
+ *   回评与帖子    偶发回评、讨论帖、去重
+ *   节奏与配置    随机延后、开关解析、节奏模型
+ *   台账核对      reconcileLedger：确认已发的猹评还在不在
+ *   会话复用与刷新  复用旧 token、必要时刷新
+ *   请求与鉴权    授权头、响应解析、统一关闭
+ *   工具          类型容错、文本清洗
+ * </pre>
+ * 文档构造已外移到 {@link WatchaDocuments}，这里只留编排与状态。
+ */
 public class WatchaCheckInTask extends CheckInTask {
 
     private static final String DEFAULT_BASE_URL = "https://watcha.cn";
@@ -89,7 +113,6 @@ public class WatchaCheckInTask extends CheckInTask {
             "milestone.user_subscribe", "milestone.like", "milestone.emoji_master"
     };
     private static final int WEEKLY_TIERS = 3;
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final int REQUEST_TIMEOUT = 30000;
 
     private final Map<String, String> environment;
@@ -97,12 +120,12 @@ public class WatchaCheckInTask extends CheckInTask {
     private final WatchaAiCopywriter copywriter;
     /** 浏览器模式下复用同一个页面，登录、浏览、提交都在里面完成。 */
     private WatchaBrowserTransport browserTransport;
-    /** 猹评台账：发过什么、还在不在。用来在被折叠时自动停手。 */
     /** HTTP 登录拿到的 refresh_token。 */
     private String httpRefreshToken = "";
     /** 所有落地状态都放在这个目录下，测试可以指到临时目录。 */
     private final File stateDir;
     private final File sessionFile;
+    /** 猹评台账：发过什么、还在不在。用来在被折叠时自动停手。 */
     private final WatchaReviewLedger ledger;
     private static final String LEDGER_FILE = "watcha-review-ledger.json";
     private final String baseUrl;
@@ -149,6 +172,8 @@ public class WatchaCheckInTask extends CheckInTask {
         return new NotificationSection("观猹签到", messageBlocks);
     }
 
+    // ==================== 会话 ====================
+
     /**
      * 建立会话。开了 WATCHA_BROWSER 就用真浏览器登录，后续写操作也在浏览器里发；
      * 否则还是走原来的纯 HTTP 通道。
@@ -188,6 +213,8 @@ public class WatchaCheckInTask extends CheckInTask {
         }
         return login(username, password);
     }
+
+    // ==================== 签到主流程 ====================
 
     @Override
     public CheckInTask run() {
@@ -253,6 +280,8 @@ public class WatchaCheckInTask extends CheckInTask {
         System.out.println("[观猹] 签到任务结束");
         return this;
     }
+
+    // ==================== 签到与上报 ====================
 
     private CheckInReport performCheckIn(String token, String displayName) {
         JSONObject today = requestData(authorized(HttpRequest.get(todayUrl), token).execute(), "查询今日签到");
@@ -335,6 +364,8 @@ public class WatchaCheckInTask extends CheckInTask {
      * {@code WATCHA_PUBLISH_POST} 控制讨论帖，发帖目前没有风控问题，可以单独打开。
      * 旧键 {@code WATCHA_PUBLISH} 作为讨论帖开关的后备值，{@code WATCHA_REVIEW_REMINDER} 作为猹评提醒的后备值。
      */
+    // ==================== 任务与领奖 ====================
+
     private void completeQuests(String token) {
         QuestRun run = new QuestRun();
         reconcileLedger(token, run);
@@ -591,6 +622,8 @@ public class WatchaCheckInTask extends CheckInTask {
         return total;
     }
 
+    // ==================== 猹评 ====================
+
     private void remindReview(JSONObject items, String token, QuestRun run) {
         JSONObject daily = items.getJSONObject("daily.product_review");
         if (daily == null || isClosed(daily.getStr("status"))) {
@@ -645,7 +678,7 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("建议：", "人工看一眼账号，确认后删除 state/watcha-review-ledger.json 再恢复");
             return;
         }
-        if (ledger.paused(LocalDate.now(SHANGHAI))) {
+        if (ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
             run.block.addLine("今日猹评：已自动停写（累计 " + ledger.strikes() + " 条不见了）");
             run.block.addLine("建议：", "人工看一眼账号，确认后清空 state/watcha-review-ledger.json 再恢复");
             return;
@@ -661,9 +694,9 @@ public class WatchaCheckInTask extends CheckInTask {
         }
         WatchaReviewPlan.Persona persona = WatchaReviewPlan.Persona.of(environment.get(PERSONA_KEY));
         WatchaReviewPlan plan = optionEnabled(FORCE_KEY, new MessageBlock())
-                ? WatchaReviewPlan.planForced(LocalDate.now(SHANGHAI), target.id,
+                ? WatchaReviewPlan.planForced(LocalDate.now(Clock.SHANGHAI), target.id,
                         intOption(REVIEW_DELAY_KEY, 25), persona)
-                : WatchaReviewPlan.plan(LocalDate.now(SHANGHAI), target.id, quietWeekRate(),
+                : WatchaReviewPlan.plan(LocalDate.now(Clock.SHANGHAI), target.id, quietWeekRate(),
                         intOption(REVIEW_DELAY_KEY, 25), persona, accountWeekSeed());
         if (plan.skip) {
             run.block.addLine("今日猹评：今天不写");
@@ -786,7 +819,7 @@ public class WatchaCheckInTask extends CheckInTask {
      * 返回 null 表示推荐位全都评过了，调用方据此收尾。
      */
     private ReviewTarget pickReviewTarget(String token, JSONObject daily, QuestRun run) {
-        Random pick = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(SHANGHAI), 733)));
+        Random pick = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(Clock.SHANGHAI), 733)));
         if (pick.nextDouble() < doubleOption(OFF_QUEST_KEY, 0.15)) {
             LoadedProduct product = randomReviewedProduct(token, run);
             if (product != null) {
@@ -818,9 +851,11 @@ public class WatchaCheckInTask extends CheckInTask {
      * 偶发回评。只在今天评过的产品下面找目标，理由和猹评一样：刚用过的人才可能顺手接一句。
      * 目标条件收紧到「近 10 天、有实质内容、我没回过」，避免回评本身变成可复用的模板。
      */
+    // ==================== 回评与帖子 ====================
+
     private void replyToOthers(String token, QuestRun run) {
         double rate = doubleOption(REPLY_RATE_KEY, 0.3);
-        Random random = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(SHANGHAI), 991)));
+        Random random = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(Clock.SHANGHAI), 991)));
         if (random.nextDouble() > rate) {
             return;
         }
@@ -904,7 +939,7 @@ public class WatchaCheckInTask extends CheckInTask {
             return null;
         }
         List<ReplyTarget> candidates = new ArrayList<ReplyTarget>();
-        LocalDate limit = LocalDate.now(SHANGHAI).minusDays(10);
+        LocalDate limit = LocalDate.now(Clock.SHANGHAI).minusDays(10);
         for (int index = 0; index < items.size(); index++) {
             JSONObject item = items.getJSONObject(index);
             if (item == null || boolValue(item, "is_deleted")) {
@@ -930,7 +965,7 @@ public class WatchaCheckInTask extends CheckInTask {
         if (candidates.isEmpty()) {
             return null;
         }
-        long seed = WatchaReviewPlan.mix(productId * 31L + LocalDate.now(SHANGHAI).toEpochDay());
+        long seed = WatchaReviewPlan.mix(productId * 31L + LocalDate.now(Clock.SHANGHAI).toEpochDay());
         Collections.shuffle(candidates, new Random(seed));
         for (ReplyTarget candidate : candidates) {
             if (!alreadyReplied(token, candidate.id, myId)) {
@@ -978,13 +1013,15 @@ public class WatchaCheckInTask extends CheckInTask {
             return false;
         }
         try {
-            return !Instant.parse(createdAt.trim()).atZone(SHANGHAI).toLocalDate().isBefore(limit);
+            return !Instant.parse(createdAt.trim()).atZone(Clock.SHANGHAI).toLocalDate().isBefore(limit);
         } catch (DateTimeParseException e) {
             return true;
         }
     }
 
     /** 开跑时间也抖动一下。固定在同一个分钟开始，是比文案更容易被抓的规律。 */
+    // ==================== 节奏与配置 ====================
+
     private void awaitStartJitter() {
         int fallback = publishesSomething() ? 20 : 0;
         pause.startJitter(intOption(JITTER_KEY, fallback));
@@ -1061,6 +1098,8 @@ public class WatchaCheckInTask extends CheckInTask {
      * 回查台账里记过的猹评还在不在。少一条就记一次违规，够两次就自动停写。
      * 只读，不改站内任何东西。
      */
+    // ==================== 台账核对 ====================
+
     private void reconcileLedger(String token, QuestRun run) {
         if (ledger.publishedCount() == 0) {
             return;
@@ -1092,8 +1131,8 @@ public class WatchaCheckInTask extends CheckInTask {
         if (lost > 0) {
             run.block.addLine("猹评对账：", String.valueOf(lost), " 条不见了（累计 ", String.valueOf(ledger.strikes()), " 次）");
         }
-        if (ledger.paused(LocalDate.now(SHANGHAI))) {
-            run.block.addLine("已自动停写猹评，停到 ", ledger.pausedUntilText(LocalDate.now(SHANGHAI)));
+        if (ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
+            run.block.addLine("已自动停写猹评，停到 ", ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI)));
         }
     }
 
@@ -1119,7 +1158,7 @@ public class WatchaCheckInTask extends CheckInTask {
             if (ids.isEmpty()) {
                 return null;
             }
-            Random random = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(SHANGHAI), 997)));
+            Random random = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(Clock.SHANGHAI), 997)));
             Collections.shuffle(ids, random);
             for (int id : ids.subList(0, Math.min(5, ids.size()))) {
                 pause.quick();
@@ -1172,6 +1211,8 @@ public class WatchaCheckInTask extends CheckInTask {
      * 先复用会话，能不登录就不登录。
      * 顺序：现成的 access_token 还能用 → 用 refresh_token 换一个 → 都不行返回空，交给调用方登录。
      */
+    // ==================== 会话复用与刷新 ====================
+
     private String reuseSession(WatchaSession session, boolean browser) {
         if (!session.hasAccess() && !session.hasRefresh()) {
             return "";
@@ -1363,7 +1404,7 @@ public class WatchaCheckInTask extends CheckInTask {
             if (posts == null) {
                 return false;
             }
-            LocalDate today = LocalDate.now(SHANGHAI);
+            LocalDate today = LocalDate.now(Clock.SHANGHAI);
             for (int index = 0; index < posts.size(); index++) {
                 JSONObject post = posts.getJSONObject(index);
                 String createdAt = post == null ? null : post.getStr("create_at");
@@ -1391,7 +1432,7 @@ public class WatchaCheckInTask extends CheckInTask {
             return false;
         }
         try {
-            return Instant.parse(createdAt.trim()).atZone(SHANGHAI).toLocalDate().equals(day);
+            return Instant.parse(createdAt.trim()).atZone(Clock.SHANGHAI).toLocalDate().equals(day);
         } catch (DateTimeParseException e) {
             return createdAt.trim().startsWith(day.toString());
         }
@@ -1535,6 +1576,8 @@ public class WatchaCheckInTask extends CheckInTask {
         }
     }
 
+    // ==================== 请求与鉴权 ====================
+
     private HttpRequest authorized(HttpRequest request, String token) {
         return authorized(request, token, "/quest");
     }
@@ -1621,6 +1664,8 @@ public class WatchaCheckInTask extends CheckInTask {
         }
         return headers;
     }
+
+    // ==================== 工具 ====================
 
     static boolean boolValue(JSONObject object, String key) {
         if (object == null) {

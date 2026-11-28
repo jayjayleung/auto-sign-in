@@ -40,6 +40,25 @@ import java.util.regex.Pattern;
  * <p>
  * 具体动作拆分在 {@link SiemensForumActions} 和 {@link SiemensAnswerActions}，本类只负责编排、
  * 登录签到、抽奖、AI 生成以及风控（同日去重、同类间隔、连续失败熔断）。
+ * <p>
+ * 这个类有 100 多个方法，按职责分成若干段，阅读时可以按下面的目录跳转
+ * （行号会随改动漂移，用编辑器搜索分区标题）：
+ * <pre>
+ *   会话复用      登录态恢复与保存
+ *   签到主流程    run / execute：复用会话 → 签到 → 抽奖 → 每日任务 → 领奖答题
+ *   开关判定      SIEMENS_ENABLED / DAILY_TASKS / STORY_POST 的解析
+ *   每日任务编排  逐项执行、失败熔断、结果归类、补库、上报
+ *   任务列表      拉取站点任务清单、判断待完成项
+ *   风控          同日去重、同类提交间隔、任务状态标记
+ *   签到与抽奖    签到接口、抽奖、西币汇总
+ *   AI 生成       文案生成入口（实现在 {@link SiemensCopywriter}）
+ *   登录          密码登录、商城 token、登录结果判定
+ *   签到结果判定  判断站点返回是否可信、是否真的签成
+ *   请求与工具    HTTP 通道（实现在 {@link SiemensHttp}）、路径、状态标记、文本工具
+ * </pre>
+ * 真正有状态的逻辑已经外移：{@link SiemensHttp} 管请求与 Cookie，
+ * {@link SiemensCopywriter} 管文案与熔断，{@link SiemensContentMatch} 管相关性判定。
+ * 留在本类的只有「按什么顺序做什么」。
  */
 public class SiemensCheckInTask extends CheckInTask {
 
@@ -380,6 +399,8 @@ public class SiemensCheckInTask extends CheckInTask {
         return new NotificationSection("西门子签到", messageBlocks);
     }
 
+    // ==================== 签到主流程 ====================
+
     @Override
     public CheckInTask run() {
         try {
@@ -592,7 +613,7 @@ public class SiemensCheckInTask extends CheckInTask {
         return String.join("，", parts);
     }
 
-    // ==================== 每日任务编排 ====================
+    // ==================== 开关判定 ====================
 
     /**
      * 总开关，默认开启。
@@ -627,6 +648,8 @@ public class SiemensCheckInTask extends CheckInTask {
         }
         return !"false".equalsIgnoreCase(flag.trim());
     }
+
+    // ==================== 每日任务编排 ====================
 
     /** 把剩下的每日任务做掉，逐项独立执行，某一项失败不影响其他项。 */
     private void completeDailyTasks() {
