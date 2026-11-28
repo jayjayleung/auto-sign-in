@@ -34,7 +34,7 @@ final class WatchaSession {
             return empty();
         }
         try {
-            JSONObject json = JSONUtil.parseObj(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+            JSONObject json = JSONUtil.parseObj(StateStore.readText(file.toPath()));
             return new WatchaSession(json.getStr("access_token"), json.getStr("refresh_token"),
                     json.getLong("saved_at", 0L));
         } catch (Exception e) {

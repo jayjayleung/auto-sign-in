@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.util.Clock;
 import cn.hutool.core.util.StrUtil;
 import org.jayjay.autosignin.state.StateStore;
 import org.jayjay.autosignin.util.AiClient;
@@ -82,7 +83,6 @@ final class ContentBank {
     static final long REFILL_BUDGET_MILLIS = 6 * 60_000L;
 
     /** 业务时区固定北京时间：容器和 GitHub Actions 的 TZ 不同，日期口径必须显式指定。 */
-    private static final java.time.ZoneId SHANGHAI = java.time.ZoneId.of("Asia/Shanghai");
 
     private final SiemensCheckInTask task;
     private final Path file;
@@ -105,7 +105,7 @@ final class ContentBank {
         JSONObject ready = firstReady(kind);
         if (ready != null) {
             ready.set("status", USED);
-            ready.set("usedAt", java.time.LocalDateTime.now(SHANGHAI).toString());
+            ready.set("usedAt", java.time.LocalDateTime.now(Clock.SHANGHAI).toString());
             save();
             return new String[]{ready.getStr("title"), ready.getStr("body")};
         }
@@ -251,7 +251,7 @@ final class ContentBank {
         item.set("title", title);
         item.set("body", body);
         item.set("status", status);
-        item.set("addedAt", java.time.LocalDate.now(SHANGHAI).toString());
+        item.set("addedAt", java.time.LocalDate.now(Clock.SHANGHAI).toString());
         item.set("usedAt", null);
         items.put(item);
         return true;
@@ -491,7 +491,7 @@ final class ContentBank {
             return;
         }
         try {
-            String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String text = StateStore.readText(file);
             JSONArray saved = JSONUtil.parseArray(text);
             if (saved != null) {
                 items = saved;

@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.util.Clock;
 import cn.hutool.core.util.StrUtil;
 import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.json.JSONArray;
@@ -38,7 +39,6 @@ import java.util.regex.Pattern;
 final class SiemensPipeline {
 
     static final String FILE_NAME = "siemens-pipeline.json";
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     /** 详情页链接里的问答 ID，出现在「我的提问」等页面。 */
     private static final Pattern QUESTION_LINK = Pattern.compile("(?:solve|solved)_(\\d+)_(\\d+)\\.html");
     /** 接口里的时间字段格式是 /Date(毫秒数)/。 */
@@ -245,12 +245,12 @@ final class SiemensPipeline {
         if (StrUtil.isBlank(claimUid) || claimUid.equals(myUid) || StrUtil.isBlank(claimAt)) {
             return false;
         }
-        return LocalDate.now(SHANGHAI).toString().equals(claimAt);
+        return LocalDate.now(Clock.SHANGHAI).toString().equals(claimAt);
     }
 
     private void claimQuestion(JSONObject round, String myUid) {
         round.set("claimUid", myUid);
-        round.set("claimAt", LocalDate.now(SHANGHAI).toString());
+        round.set("claimAt", LocalDate.now(Clock.SHANGHAI).toString());
         save();
     }
 
@@ -282,7 +282,7 @@ final class SiemensPipeline {
             return;
         }
         round.set("adoptClosed", true);
-        round.set("adoptClosedAt", LocalDate.now(SHANGHAI).toString());
+        round.set("adoptClosedAt", LocalDate.now(Clock.SHANGHAI).toString());
         save();
     }
 
@@ -295,7 +295,7 @@ final class SiemensPipeline {
         }
         try {
             long gap = java.time.temporal.ChronoUnit.DAYS.between(
-                    LocalDate.parse(askedAt.trim()), LocalDate.now(SHANGHAI));
+                    LocalDate.parse(askedAt.trim()), LocalDate.now(Clock.SHANGHAI));
             return gap > ANSWER_WINDOW_DAYS;
         } catch (Exception e) {
             return false;
@@ -404,7 +404,7 @@ final class SiemensPipeline {
             round.set("qid", qid);
             round.set("cid", StrUtil.blankToDefault(cid, SiemensAnswerActions.BOARD_ID));
             round.set("askerUid", myUid);
-            round.set("askedAt", LocalDate.now(SHANGHAI).toString());
+            round.set("askedAt", LocalDate.now(Clock.SHANGHAI).toString());
             if (StrUtil.isNotBlank(title)) {
                 round.set("title", title);
             }
@@ -440,7 +440,7 @@ final class SiemensPipeline {
             JSONObject answer = JSONUtil.createObj();
             answer.set("aid", mine.getStr("A_ID"));
             answer.set("uid", myUid);
-            answer.set("at", LocalDate.now(SHANGHAI).toString());
+            answer.set("at", LocalDate.now(Clock.SHANGHAI).toString());
             round.set("answer", answer);
             save();
             System.out.println("[西门子] 记录本轮回答：" + qid + "/" + mine.getStr("A_ID"));
@@ -602,14 +602,14 @@ final class SiemensPipeline {
             // 站点允许提问者 7 天内采纳，超期或用「无满意答案」关闭后就再也采纳不了。
             if (isQuestionClosed(qid)) {
                 round.set("adoptClosed", true);
-                round.set("adoptClosedAt", LocalDate.now(SHANGHAI).toString());
+                round.set("adoptClosedAt", LocalDate.now(Clock.SHANGHAI).toString());
                 save();
                 System.out.println("[西门子] 问题已关闭，跳过采纳：" + qid);
                 continue;
             }
             if (adopt(qid, cid, aid, answerer)) {
                 round.set("adopted", true);
-                round.set("adoptedAt", LocalDate.now(SHANGHAI).toString());
+                round.set("adoptedAt", LocalDate.now(Clock.SHANGHAI).toString());
                 save();
                 System.out.println("[西门子] 已采纳兄弟账号的回答：" + qid + "/" + aid);
             }
@@ -758,7 +758,7 @@ final class SiemensPipeline {
      * 再看本账号自己有没有评过，保证同一天不会重复提交。
      */
     boolean siblingCommentAllowed(String uid) {
-        LocalDate today = LocalDate.now(SHANGHAI);
+        LocalDate today = LocalDate.now(Clock.SHANGHAI);
         if (!isSiblingCommentDay(today)) {
             return false;
         }
@@ -820,7 +820,7 @@ final class SiemensPipeline {
             comments = JSONUtil.createObj();
             store.set("siblingComments", comments);
         }
-        comments.set(uid, LocalDate.now(SHANGHAI).toString());
+        comments.set(uid, LocalDate.now(Clock.SHANGHAI).toString());
         save();
     }
 
@@ -960,7 +960,7 @@ final class SiemensPipeline {
         if (list == null) {
             return null;
         }
-        String today = LocalDate.now(SHANGHAI).toString();
+        String today = LocalDate.now(Clock.SHANGHAI).toString();
         for (int i = 0; i < list.size(); i++) {
             JSONObject item = list.getJSONObject(i);
             if (item != null && myUid.equals(item.getStr("U_ID")) && today.equals(dateOf(item.getStr("Q_InputTime")))) {
@@ -1002,7 +1002,7 @@ final class SiemensPipeline {
             return;
         }
         try {
-            String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String text = StateStore.readText(file);
             JSONObject saved = JSONUtil.parseObj(text);
             if (saved != null) {
                 if (saved.getJSONArray("accounts") == null) {
@@ -1065,7 +1065,7 @@ final class SiemensPipeline {
         }
         try {
             long millis = Long.parseLong(matcher.group(1));
-            return Instant.ofEpochMilli(millis).atZone(SHANGHAI).toLocalDate().toString();
+            return Instant.ofEpochMilli(millis).atZone(Clock.SHANGHAI).toLocalDate().toString();
         } catch (NumberFormatException e) {
             return "";
         }

@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.dashboard;
 
+import org.jayjay.autosignin.util.Clock;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
@@ -22,7 +23,6 @@ import java.util.List;
  */
 public final class DashboardState {
 
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private final Path stateRoot;
     private final List<String> instances;
@@ -70,7 +70,7 @@ public final class DashboardState {
     JSONObject overview() {
         JSONObject root = new JSONObject();
         root.set("generatedAt", RunHistory.displayTime(Instant.now().toString()));
-        root.set("today", LocalDate.now(SHANGHAI).toString());
+        root.set("today", LocalDate.now(Clock.SHANGHAI).toString());
         JSONArray list = new JSONArray();
         int ranToday = 0;
         int withTodayRecord = 0;

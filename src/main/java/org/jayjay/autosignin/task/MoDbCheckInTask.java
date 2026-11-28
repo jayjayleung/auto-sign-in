@@ -273,7 +273,7 @@ public class MoDbCheckInTask extends CheckInTask {
             return "";
         }
         try {
-            JSONObject json = JSONUtil.parseObj(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+            JSONObject json = JSONUtil.parseObj(StateStore.readText(file));
             return StrUtil.blankToDefault(json.getStr("token"), "");
         } catch (Exception e) {
             return "";

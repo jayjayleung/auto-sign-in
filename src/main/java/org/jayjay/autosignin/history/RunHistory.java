@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.history;
 
+import org.jayjay.autosignin.util.Clock;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
@@ -45,12 +46,10 @@ public final class RunHistory {
     /** 保留天数，超过的在每次写入后清理。 */
     static final int KEEP_DAYS = 30;
 
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     /** 每次运行写一份状态目录下的日志文件，容器重建后仍可从宿主机查看。 */
     public static final String LOG_DIR_NAME = "logs";
     private static final DateTimeFormatter FILE_NAME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH-mm-ss");
-    private static final DateTimeFormatter TIME_TEXT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private RunHistory() {
     }
@@ -73,7 +72,7 @@ public final class RunHistory {
         try {
             Path dir = stateDir.resolve(DIR_NAME);
             Files.createDirectories(dir);
-            Path target = uniqueFile(dir, startedAt.atZone(SHANGHAI));
+            Path target = uniqueFile(dir, startedAt.atZone(Clock.SHANGHAI));
             // 原子写：看板可能正在读这份记录，写到一半会解析失败被当成坏记录跳过。
             StateStore.of(stateDir).writeAtomic(
                     target, toJson(sections, startedAt, finishedAt).toString());
@@ -169,7 +168,7 @@ public final class RunHistory {
 
     private static JSONObject readFile(Path file) {
         try {
-            JSONObject record = JSONUtil.parseObj(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+            JSONObject record = JSONUtil.parseObj(StateStore.readText(file));
             record.set("file", file.getFileName().toString());
             return record;
         } catch (Exception e) {
@@ -260,7 +259,7 @@ public final class RunHistory {
     }
 
     private static void prune(Path dir) {
-        LocalDate cutoff = LocalDate.now(SHANGHAI).minusDays(KEEP_DAYS);
+        LocalDate cutoff = LocalDate.now(Clock.SHANGHAI).minusDays(KEEP_DAYS);
         List<Path> stale = new ArrayList<Path>();
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "*.json")) {
             for (Path file : stream) {
@@ -318,7 +317,7 @@ public final class RunHistory {
 
     /** 统一用上海时区的偏移量记时间，跨时区打开记录也不会错位；截到秒，避免纳秒噪声。 */
     static String iso(Instant instant) {
-        return instant.atZone(SHANGHAI).toOffsetDateTime()
+        return instant.atZone(Clock.SHANGHAI).toOffsetDateTime()
                 .truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
     }
 
@@ -328,7 +327,7 @@ public final class RunHistory {
             return "";
         }
         try {
-            return TIME_TEXT.format(java.time.OffsetDateTime.parse(isoTimestamp.trim()).atZoneSameInstant(SHANGHAI));
+            return Clock.TIME_TEXT.format(java.time.OffsetDateTime.parse(isoTimestamp.trim()).atZoneSameInstant(Clock.SHANGHAI));
         } catch (DateTimeParseException e) {
             return isoTimestamp;
         }
@@ -345,8 +344,8 @@ public final class RunHistory {
             return false;
         }
         try {
-            return java.time.OffsetDateTime.parse(isoTimestamp.trim()).atZoneSameInstant(SHANGHAI)
-                    .toLocalDate().equals(LocalDate.now(SHANGHAI));
+            return java.time.OffsetDateTime.parse(isoTimestamp.trim()).atZoneSameInstant(Clock.SHANGHAI)
+                    .toLocalDate().equals(LocalDate.now(Clock.SHANGHAI));
         } catch (DateTimeParseException e) {
             return false;
         }

@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.site;
 
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.core.codec.Base64;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
@@ -53,7 +54,7 @@ final class WatchaStatus {
             sessionFields.add(SiteStatus.Field.of("会话", "已保存", SiteStatus.Level.OK));
             try {
                 JSONObject saved = JSONUtil.parseObj(
-                        new String(Files.readAllBytes(session), StandardCharsets.UTF_8));
+                        StateStore.readText(session));
                 Long savedAt = saved.getLong("saved_at");
                 if (savedAt != null) {
                     sessionFields.add(SiteStatus.Field.of("保存于",
@@ -79,7 +80,7 @@ final class WatchaStatus {
         if (ledger != null && Files.isRegularFile(ledger)) {
             try {
                 JSONObject data = JSONUtil.parseObj(
-                        new String(Files.readAllBytes(ledger), StandardCharsets.UTF_8));
+                        StateStore.readText(ledger));
                 int strikes = data.getInt("strikes", 0);
                 JSONArray published = data.getJSONArray("published");
                 int count = published == null ? 0 : published.size();

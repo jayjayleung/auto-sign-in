@@ -1,5 +1,7 @@
 package org.jayjay.autosignin.site;
 
+import org.jayjay.autosignin.util.Clock;
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
@@ -209,7 +211,7 @@ final class SiemensStatus {
         try {
             return java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
                     .format(java.time.OffsetDateTime.parse(isoTimestamp.trim())
-                            .atZoneSameInstant(StatusFiles.SHANGHAI));
+                            .atZoneSameInstant(Clock.SHANGHAI));
         } catch (Exception e) {
             return isoTimestamp;
         }
@@ -276,7 +278,7 @@ final class SiemensStatus {
         try {
             LocalDate start = java.time.OffsetDateTime.parse(firstSeenLocked.trim()).toLocalDate();
             LocalDate end = StrUtil.isBlank(unlockedAt)
-                    ? LocalDate.now(StatusFiles.SHANGHAI)
+                    ? LocalDate.now(Clock.SHANGHAI)
                     : java.time.OffsetDateTime.parse(unlockedAt.trim()).toLocalDate();
             long days = ChronoUnit.DAYS.between(start, end);
             return days < 0 ? null : days;
@@ -297,7 +299,7 @@ final class SiemensStatus {
         Map<String, int[]> byKind = new LinkedHashMap<String, int[]>();
         try {
             JSONArray items = JSONUtil.parseArray(
-                    new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+                    StateStore.readText(file));
             for (int index = 0; index < items.size(); index++) {
                 JSONObject item = items.getJSONObject(index);
                 if (item == null) {
@@ -357,7 +359,7 @@ final class SiemensStatus {
         }
         try {
             JSONObject data = JSONUtil.parseObj(
-                    new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+                    StateStore.readText(file));
             JSONArray accounts = data.getJSONArray("accounts");
             JSONArray rounds = data.getJSONArray("rounds");
             int adopted = 0;

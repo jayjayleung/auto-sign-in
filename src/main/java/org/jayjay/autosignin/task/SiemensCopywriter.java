@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.util.Clock;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
@@ -40,7 +41,6 @@ final class SiemensCopywriter {
     /** 商城西游 AI 的问答接口。 */
     private static final String AI_CHAT_URL = "https://dida-server.siemens.com.cn/v1/external_chat/qa";
     private static final String MALL_REFERER = "https://mall.siemens.com.cn/pcweb/xiyouAi?platform=3";
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     /**
      * 生成结果：内容 + 是否该把本次任务判为失败。
@@ -206,7 +206,7 @@ final class SiemensCopywriter {
      * 任一条拿到内容就把失败计数清零。
      */
     String generateWithAi(String prompt, String avoid) {
-        String varied = prompt + "\n（今天是 " + LocalDate.now(SHANGHAI) + "，请换一个与以往不同的角度和说法"
+        String varied = prompt + "\n（今天是 " + LocalDate.now(Clock.SHANGHAI) + "，请换一个与以往不同的角度和说法"
                 + (StrUtil.isBlank(avoid) ? "。" : "，不要与下面这段雷同：" + avoid + "。");
         // 熔断后跳过外部接口，直接走商城 AI 兜底，不再为死掉的网关反复等超时。
         String external = aiGaveUp ? null : askExternalWithRetry(varied);
@@ -226,7 +226,7 @@ final class SiemensCopywriter {
         }
         String answer = askMallAi(token, varied);
         if (StrUtil.isBlank(answer) && StrUtil.isNotBlank(avoid)) {
-            answer = askMallAi(token, prompt + "\n（今天是 " + LocalDate.now(SHANGHAI) + "，换个说法重新写一遍。）");
+            answer = askMallAi(token, prompt + "\n（今天是 " + LocalDate.now(Clock.SHANGHAI) + "，换个说法重新写一遍。）");
         }
         if (StrUtil.isBlank(answer)) {
             mallUnavailable = true;
@@ -361,7 +361,7 @@ final class SiemensCopywriter {
         fallbackUses.put(kind, next + 1);
         String username = environment == null ? null : environment.get(SiemensCheckInTask.USERNAME_KEY);
         // 用日期 + 账号哈希 + 取用次数共同定位，账号不同基本不会落到同一条。
-        int seed = LocalDate.now(SHANGHAI).getDayOfYear();
+        int seed = LocalDate.now(Clock.SHANGHAI).getDayOfYear();
         if (StrUtil.isNotBlank(username)) {
             seed += Math.abs(username.trim().hashCode());
         }

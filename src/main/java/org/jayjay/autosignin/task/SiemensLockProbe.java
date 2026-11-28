@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.util.Clock;
 import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
@@ -62,7 +63,6 @@ public final class SiemensLockProbe {
     static final String NO_SESSION = "no_session";
     static final String UNKNOWN = "unknown";
 
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final int TIMEOUT_MILLIS = 20000;
 
     private SiemensLockProbe() {
@@ -77,7 +77,7 @@ public final class SiemensLockProbe {
         Path stateDir = CheckInTask.stateDir();
         String key = CheckInTask.accountKey(username);
         Path file = stateDir.resolve(FILE_PREFIX + key + ".json");
-        String checkedAt = OffsetDateTime.now(SHANGHAI).withNano(0).toString();
+        String checkedAt = OffsetDateTime.now(Clock.SHANGHAI).withNano(0).toString();
         Path sessionFile = stateDir.resolve("siemens-session-" + key + ".txt");
         String cookie = cookieHeader(sessionFile);
         if (StrUtil.isBlank(cookie)) {
@@ -187,7 +187,7 @@ public final class SiemensLockProbe {
         }
         List<String> lines;
         try {
-            lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+            lines = StateStore.readLines(file);
         } catch (Exception e) {
             return "";
         }
@@ -229,7 +229,7 @@ public final class SiemensLockProbe {
             return null;
         }
         try {
-            return JSONUtil.parseObj(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+            return JSONUtil.parseObj(StateStore.readText(file));
         } catch (Exception e) {
             // 文件损坏时按「没有基准」处理，下一次探测重新建立。
             return null;
@@ -255,7 +255,7 @@ public final class SiemensLockProbe {
         try {
             LocalDate start = LocalDate.parse(StrUtil.subPre(firstSeenLocked.trim(), 10));
             LocalDate end = StrUtil.isBlank(unlockedAt)
-                    ? LocalDate.now(SHANGHAI)
+                    ? LocalDate.now(Clock.SHANGHAI)
                     : LocalDate.parse(StrUtil.subPre(unlockedAt.trim(), 10));
             return end.toEpochDay() - start.toEpochDay();
         } catch (Exception e) {

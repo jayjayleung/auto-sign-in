@@ -50,7 +50,7 @@ final class WatchaReviewLedger {
             return ledger;
         }
         try {
-            JSONObject json = JSONUtil.parseObj(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+            JSONObject json = JSONUtil.parseObj(StateStore.readText(file.toPath()));
             ledger.strikes = json.getInt("strikes", 0);
             JSONArray array = json.getJSONArray("published");
             if (array != null) {

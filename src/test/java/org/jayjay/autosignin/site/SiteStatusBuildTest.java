@@ -154,9 +154,9 @@ public class SiteStatusBuildTest {
 
     @Test
     public void 锁定时长从首次发现算到今天() {
-        java.time.LocalDate today = java.time.LocalDate.now(StatusFiles.SHANGHAI);
+        java.time.LocalDate today = java.time.LocalDate.now(org.jayjay.autosignin.util.Clock.SHANGHAI);
         String firstSeen = today.minusDays(3).atTime(10, 0)
-                .atZone(StatusFiles.SHANGHAI).toOffsetDateTime().toString();
+                .atZone(org.jayjay.autosignin.util.Clock.SHANGHAI).toOffsetDateTime().toString();
 
         Long days = SiemensStatus.lockedDays(firstSeen, "");
 
@@ -165,11 +165,11 @@ public class SiteStatusBuildTest {
 
     @Test
     public void 解锁后时长按恢复日算() {
-        java.time.LocalDate today = java.time.LocalDate.now(StatusFiles.SHANGHAI);
+        java.time.LocalDate today = java.time.LocalDate.now(org.jayjay.autosignin.util.Clock.SHANGHAI);
         String firstSeen = today.minusDays(5).atTime(10, 0)
-                .atZone(StatusFiles.SHANGHAI).toOffsetDateTime().toString();
+                .atZone(org.jayjay.autosignin.util.Clock.SHANGHAI).toOffsetDateTime().toString();
         String unlocked = today.minusDays(2).atTime(10, 0)
-                .atZone(StatusFiles.SHANGHAI).toOffsetDateTime().toString();
+                .atZone(org.jayjay.autosignin.util.Clock.SHANGHAI).toOffsetDateTime().toString();
 
         assertEquals(Long.valueOf(3L), SiemensStatus.lockedDays(firstSeen, unlocked));
     }

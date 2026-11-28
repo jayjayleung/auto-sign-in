@@ -1559,21 +1559,44 @@ public class WatchaCheckInTask extends CheckInTask {
                 || "PATCH".equalsIgnoreCase(method);
     }
 
+    /**
+     * 解析响应里的 data 字段，并在读完之后关闭响应。
+     * <p>
+     * {@code HttpResponse} 持有底层连接，不关会让连接池慢慢耗尽——长时间运行的容器里
+     * 表现为「跑到一半突然所有请求都超时」，而且看不出和哪次请求有关。
+     * 这里统一在 finally 关掉，调用方不必每处都写 try-with-resources。
+     */
     private JSONObject requestData(HttpResponse response, String action) {
-        JSONObject payload = toJSON(response.body());
-        if (payload == null) {
-            throw new IllegalStateException(action + "失败：服务返回了无效数据");
+        try {
+            JSONObject payload = toJSON(response.body());
+            if (payload == null) {
+                throw new IllegalStateException(action + "失败：服务返回了无效数据");
+            }
+            int httpStatus = response.getStatus();
+            Integer statusCode = payload.getInt("statusCode");
+            if (httpStatus == 449 || (statusCode != null && statusCode == 449)) {
+                throw new IllegalStateException(action + "失败：需要完成验证码");
+            }
+            if (httpStatus < 200 || httpStatus >= 300 || (statusCode != null && statusCode != 200)) {
+                throw new IllegalStateException(action + "失败：" + safeMessage(payload.getStr("message")));
+            }
+            JSONObject data = payload.getJSONObject("data");
+            return data == null ? JSONUtil.createObj() : data;
+        } finally {
+            closeQuietly(response);
         }
-        int httpStatus = response.getStatus();
-        Integer statusCode = payload.getInt("statusCode");
-        if (httpStatus == 449 || (statusCode != null && statusCode == 449)) {
-            throw new IllegalStateException(action + "失败：需要完成验证码");
+    }
+
+    /** 关掉响应；关闭本身失败不该盖住业务异常。 */
+    private static void closeQuietly(HttpResponse response) {
+        if (response == null) {
+            return;
         }
-        if (httpStatus < 200 || httpStatus >= 300 || (statusCode != null && statusCode != 200)) {
-            throw new IllegalStateException(action + "失败：" + safeMessage(payload.getStr("message")));
+        try {
+            response.close();
+        } catch (Exception e) {
+            System.out.println("[观猹] 关闭响应失败：" + safeMessage(e.getMessage()));
         }
-        JSONObject data = payload.getJSONObject("data");
-        return data == null ? JSONUtil.createObj() : data;
     }
 
     private Map<String, String> headers() {

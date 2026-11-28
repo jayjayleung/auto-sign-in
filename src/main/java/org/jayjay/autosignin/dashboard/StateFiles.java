@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.dashboard;
 
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.core.util.StrUtil;
 
 import java.nio.charset.StandardCharsets;
@@ -63,7 +64,7 @@ final class StateFiles {
             return new ArrayList<String>();
         }
         try {
-            return Files.readAllLines(file, StandardCharsets.UTF_8);
+            return StateStore.readLines(file);
         } catch (Exception e) {
             return new ArrayList<String>();
         }
@@ -89,7 +90,7 @@ final class StateFiles {
             return "";
         }
         try {
-            return new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            return StateStore.readText(file);
         } catch (Exception e) {
             return "";
         }

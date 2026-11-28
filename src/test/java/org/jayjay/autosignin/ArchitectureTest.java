@@ -161,13 +161,17 @@ public class ArchitectureTest {
     }
 
     /**
-     * 状态文件写入只允许经过 {@code state.StateStore.writeAtomic}。
+     * 状态文件读写只允许经过 {@code state.StateStore}。
      * <p>
      * 改造前有 14 处裸 {@code Files.write}，其中锁定探测与会话文件是非原子的：
      * 写到一半被 kill 就留下半截 JSON，读回来当空处理，数据静默丢失。
+     * <p>
+     * 读侧同理：首轮只收敛了写，读仍有 19 处 {@code new String(Files.readAllBytes(...))}
+     * 与 6 处 {@code Files.readAllLines}，各写各的容错。现在统一走
+     * StateStore.readText / readLines，失败时的行为由一处保证。
      */
     @Test
-    public void 状态写入统一走原子写入口() throws Exception {
+    public void 状态读写统一走StateStore() throws Exception {
         List<String> offenders = new ArrayList<String>();
         for (Path file : javaFiles(sourceRoot())) {
             String source = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
@@ -180,14 +184,15 @@ public class ArchitectureTest {
                 if (trimmed.startsWith("*") || trimmed.startsWith("//")) {
                     continue;
                 }
-                if (trimmed.contains("Files.write(")) {
+                if (trimmed.contains("Files.write(") || trimmed.contains("Files.readAllBytes(")
+                        || trimmed.contains("Files.readAllLines(")) {
                     offenders.add(relative);
                     break;
                 }
             }
         }
         if (!offenders.isEmpty()) {
-            fail("状态写入必须走 StateStore.writeAtomic，以下文件有裸写：\n  "
+            fail("状态读写必须走 StateStore（writeAtomic / readText / readLines），以下文件有裸 IO：\n  "
                     + String.join("\n  ", offenders));
         }
     }

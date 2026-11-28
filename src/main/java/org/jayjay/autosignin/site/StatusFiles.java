@@ -1,5 +1,7 @@
 package org.jayjay.autosignin.site;
 
+import org.jayjay.autosignin.util.Clock;
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.core.util.StrUtil;
 
 import java.nio.charset.StandardCharsets;
@@ -26,8 +28,6 @@ import java.util.Map;
  */
 final class StatusFiles {
 
-    static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
-    private static final DateTimeFormatter TIME_TEXT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private StatusFiles() {
     }
@@ -36,11 +36,11 @@ final class StatusFiles {
     static String now() {
         // 用 OffsetDateTime 而不是 ZonedDateTime：后者 toString 会带上 [Asia/Shanghai]，
         // RunHistory.displayTime 解析不了就原样返回，页面上会显示成一长串。
-        return java.time.OffsetDateTime.now(SHANGHAI).withNano(0).toString();
+        return java.time.OffsetDateTime.now(Clock.SHANGHAI).withNano(0).toString();
     }
 
     static String today() {
-        return LocalDate.now(SHANGHAI).toString();
+        return LocalDate.now(Clock.SHANGHAI).toString();
     }
 
     /** 毫秒时间戳转展示文本；非法返回空串。 */
@@ -48,7 +48,7 @@ final class StatusFiles {
         if (millis <= 0) {
             return "";
         }
-        return TIME_TEXT.format(java.time.Instant.ofEpochMilli(millis).atZone(SHANGHAI));
+        return Clock.TIME_TEXT.format(java.time.Instant.ofEpochMilli(millis).atZone(Clock.SHANGHAI));
     }
 
     /** 按前缀找最新的那个文件；目录不存在或没有匹配返回 null。 */
@@ -79,7 +79,7 @@ final class StatusFiles {
             return "";
         }
         try {
-            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+            for (String line : StateStore.readLines(file)) {
                 if (StrUtil.isNotBlank(line)) {
                     return line.trim();
                 }
@@ -97,7 +97,7 @@ final class StatusFiles {
         }
         int count = 0;
         try {
-            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+            for (String line : StateStore.readLines(file)) {
                 if (StrUtil.isNotBlank(line)) {
                     count++;
                 }
@@ -135,7 +135,7 @@ final class StatusFiles {
             return empty;
         }
         try {
-            String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String text = StateStore.readText(file);
             cn.hutool.json.JSONObject json = cn.hutool.json.JSONUtil.parseObj(text);
             return json == null ? empty : new LinkedHashMap<String, Object>(json);
         } catch (Exception e) {

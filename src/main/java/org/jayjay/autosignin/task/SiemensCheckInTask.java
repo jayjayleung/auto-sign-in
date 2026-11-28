@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.util.Clock;
 import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import org.jayjay.autosignin.state.StateStore;
@@ -970,7 +971,6 @@ public class SiemensCheckInTask extends CheckInTask {
     }
 
     /** 业务时区固定北京时间：容器和 GitHub Actions 的 TZ 不同，日期口径必须显式指定。 */
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     /**
      * 判断今天是否已经跑过每日任务。同一账号被多个容器或 Actions 同时配置时，
@@ -989,8 +989,8 @@ public class SiemensCheckInTask extends CheckInTask {
             if (!Files.exists(file)) {
                 return false;
             }
-            String content = new String(Files.readAllBytes(file), StandardCharsets.UTF_8).trim();
-            return LocalDate.now(SHANGHAI).toString().equals(content);
+            String content = StateStore.readText(file).trim();
+            return LocalDate.now(Clock.SHANGHAI).toString().equals(content);
         } catch (Exception e) {
             return false;
         }
@@ -1004,7 +1004,7 @@ public class SiemensCheckInTask extends CheckInTask {
         }
         Path file = runMarkerPath(username.trim());
         // 标记文件很小，但也不该裸写：半截文件会让「今天跑过没有」判错。
-        StateStore.of(stateDir()).writeAtomic(file, LocalDate.now(SHANGHAI).toString());
+        StateStore.of(stateDir()).writeAtomic(file, LocalDate.now(Clock.SHANGHAI).toString());
     }
 
     private Path runMarkerPath(String username) {
@@ -1621,7 +1621,7 @@ public class SiemensCheckInTask extends CheckInTask {
             return ids;
         }
         try {
-            String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String text = StateStore.readText(file);
             for (String line : text.split("\\R")) {
                 if (StrUtil.isNotBlank(line)) {
                     ids.add(line.trim());
@@ -1657,7 +1657,7 @@ public class SiemensCheckInTask extends CheckInTask {
             return ids;
         }
         try {
-            String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String text = StateStore.readText(file);
             for (String line : text.split("\\R")) {
                 if (StrUtil.isNotBlank(line)) {
                     ids.add(line.trim());
@@ -1700,8 +1700,8 @@ public class SiemensCheckInTask extends CheckInTask {
             return false;
         }
         try {
-            String saved = new String(Files.readAllBytes(file), StandardCharsets.UTF_8).trim();
-            return LocalDate.now(SHANGHAI).toString().equals(saved);
+            String saved = StateStore.readText(file).trim();
+            return LocalDate.now(Clock.SHANGHAI).toString().equals(saved);
         } catch (Exception e) {
             return false;
         }
@@ -1712,7 +1712,7 @@ public class SiemensCheckInTask extends CheckInTask {
         if (file == null) {
             return;
         }
-        StateStore.of(stateDir()).writeAtomic(file, LocalDate.now(SHANGHAI).toString());
+        StateStore.of(stateDir()).writeAtomic(file, LocalDate.now(Clock.SHANGHAI).toString());
     }
 
     private Path challengeMarkerPath() {

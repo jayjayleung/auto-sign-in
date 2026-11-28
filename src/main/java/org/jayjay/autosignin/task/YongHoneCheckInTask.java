@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.util.Clock;
 import cn.hutool.core.util.StrUtil;
 import com.ruiyun.jvppeteer.api.core.Browser;
 import com.ruiyun.jvppeteer.api.core.ElementHandle;
@@ -53,7 +54,6 @@ public class YongHoneCheckInTask extends CheckInTask {
     String checkInUrl = "https://club.yonghongtech.com/home.php?mod=space&uid=${user_id}&do=signlog&from=space";
     String cjUrl = "https://club.yonghongtech.com/plugin.php?id=hux_zp3:hux_zp3";
     String publishUrl = "https://club.yonghongtech.com/forum.php?mod=post&action=newthread&fid=80";
-    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final Pattern POST_DATE = Pattern.compile("(\\d{4})-(\\d{1,2})-(\\d{1,2})");
     /** 发帖页等全部资源时经常接近 30 秒，这里给到 60 秒，并改为只等 DOM 就绪。 */
     private static final Integer PUBLISH_PAGE_TIMEOUT_MILLIS = 60000;
@@ -418,7 +418,7 @@ public class YongHoneCheckInTask extends CheckInTask {
                 addMessage("未能确认今日是否已发帖，继续发布");
                 return Collections.emptySet();
             }
-            Set<String> posted = postedTitlesOn(html, LocalDate.now(SHANGHAI));
+            Set<String> posted = postedTitlesOn(html, LocalDate.now(Clock.SHANGHAI));
             System.out.println("[永洪] 今日已发帖：" + (posted.isEmpty() ? "无" : String.join("、", posted)));
             return posted;
         } catch (Exception e) {

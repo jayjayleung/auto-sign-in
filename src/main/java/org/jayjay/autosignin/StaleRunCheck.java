@@ -1,5 +1,6 @@
 package org.jayjay.autosignin;
 
+import org.jayjay.autosignin.util.Clock;
 import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import org.jayjay.autosignin.entity.MessageBlock;
@@ -29,8 +30,6 @@ public final class StaleRunCheck {
     static final long DEFAULT_HOURS = 26;
     static final String TITLE = "签到可能没有运行";
 
-    private static final DateTimeFormatter TIME_TEXT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
-            .withZone(ZoneId.of("Asia/Shanghai"));
 
     private StaleRunCheck() {
     }
@@ -63,7 +62,7 @@ public final class StaleRunCheck {
         }
         System.out.println("[运行检查] 已 " + elapsed + " 小时没有完成的运行，发送提醒");
         MessageBlock block = new MessageBlock()
-                .addLine("最近一次完成运行：", TIME_TEXT.format(last), "（", String.valueOf(elapsed), " 小时前）")
+                .addLine("最近一次完成运行：", Clock.MINUTE_TEXT.format(last), "（", String.valueOf(elapsed), " 小时前）")
                 .addLine("可能原因：任务崩溃、卡住未结束，或定时任务没有触发")
                 .addLine("排查：docker compose logs，以及 state/logs 下当天的日志");
         return new NotificationSection("运行检查", Collections.singletonList(block));

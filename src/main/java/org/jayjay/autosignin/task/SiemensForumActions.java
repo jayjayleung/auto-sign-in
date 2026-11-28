@@ -618,7 +618,7 @@ final class SiemensForumActions {
         int streak = 0;
         if (file != null && Files.exists(file)) {
             try {
-                String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8).trim();
+                String text = StateStore.readText(file).trim();
                 streak = StrUtil.isBlank(text) ? 0 : Integer.parseInt(text);
             } catch (Exception e) {
                 streak = 0;

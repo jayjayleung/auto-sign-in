@@ -189,7 +189,7 @@ final class SiemensCookieJar {
     boolean load(Path file) {
         List<String> lines;
         try {
-            lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+            lines = StateStore.readLines(file);
         } catch (Exception e) {
             return false;
         }

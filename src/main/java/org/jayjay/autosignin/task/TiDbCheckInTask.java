@@ -86,20 +86,22 @@ public class TiDbCheckInTask extends CheckInTask {
         bodyJson.set("identifier", tidbUsername);
         bodyJson.set("password", tidbPassword);
         bodyJson.set("redirect_to", redirectTo);
-        HttpResponse loginRes = HttpRequest.post(loginUrl).headerMap(headers(), true)
+        // try-with-resources：响应持有底层连接，不关会在长时间运行时耗尽连接池。
+        try (HttpResponse loginRes = HttpRequest.post(loginUrl).headerMap(headers(), true)
                 .disableCookie()
                 .body(bodyJson.toString())
-                .execute();
-        if (!loginRes.isOk()) {
-            System.err.println("[TiDB] 登录失败，HTTP " + loginRes.getStatus());
-            addMessage("TiDB 签到失败，请查看日志");
-            markFailed();
-            return;
-        }
+                .execute()) {
+            if (!loginRes.isOk()) {
+                System.err.println("[TiDB] 登录失败，HTTP " + loginRes.getStatus());
+                addMessage("TiDB 签到失败，请查看日志");
+                markFailed();
+                return;
+            }
 
-        JSONObject loginBody = toJSON(loginRes.body());
-        System.out.println("[TiDB] 登录结果：" + (loginBody == null ? "" : loginBody.getStr("detail")));
-        completeCheckIn(loginRes.getCookies(), loginRes.getCookieValue("csrftoken"));
+            JSONObject loginBody = toJSON(loginRes.body());
+            System.out.println("[TiDB] 登录结果：" + (loginBody == null ? "" : loginBody.getStr("detail")));
+            completeCheckIn(loginRes.getCookies(), loginRes.getCookieValue("csrftoken"));
+        }
     }
 
     private void runWithCookie() {
@@ -126,21 +128,25 @@ public class TiDbCheckInTask extends CheckInTask {
     private void completeCheckIn(List<HttpCookie> cookies, String csrfToken) {
         Map<String, String> checkInHeaders = checkInHeaders();
         checkInHeaders.put("x-csrftoken", csrfToken);
-        HttpResponse meRes = HttpRequest.get(userUrl).disableCookie().cookie(cookies).headerMap(checkInHeaders(), true)
-                .header("x-csrftoken", csrfToken).execute();
-        if (meRes.isOk()) {
-            JSONObject userBody = toJSON(meRes.body());
-            JSONObject data = userBody == null ? null : userBody.getJSONObject("data");
-            if (data != null) {
-                addMessage("用户名：", data.getStr("username"));
+        try (HttpResponse meRes = HttpRequest.get(userUrl).disableCookie().cookie(cookies)
+                .headerMap(checkInHeaders(), true)
+                .header("x-csrftoken", csrfToken).execute()) {
+            if (meRes.isOk()) {
+                JSONObject userBody = toJSON(meRes.body());
+                JSONObject data = userBody == null ? null : userBody.getJSONObject("data");
+                if (data != null) {
+                    addMessage("用户名：", data.getStr("username"));
+                }
             }
         }
-        HttpResponse pointRes = HttpRequest.get(pointsUrl).disableCookie().cookie(cookies).headerMap(checkInHeaders(), true).execute();
-        if (pointRes.isOk()) {
-            JSONObject pointBody = toJSON(pointRes.body());
-            JSONObject data = pointBody == null ? null : pointBody.getJSONObject("data");
-            if (data != null) {
-                addMessage("当前积分：", data.getStr("current_points"));
+        try (HttpResponse pointRes = HttpRequest.get(pointsUrl).disableCookie().cookie(cookies)
+                .headerMap(checkInHeaders(), true).execute()) {
+            if (pointRes.isOk()) {
+                JSONObject pointBody = toJSON(pointRes.body());
+                JSONObject data = pointBody == null ? null : pointBody.getJSONObject("data");
+                if (data != null) {
+                    addMessage("当前积分：", data.getStr("current_points"));
+                }
             }
         }
         System.out.println("[TiDB] 开始签到");
