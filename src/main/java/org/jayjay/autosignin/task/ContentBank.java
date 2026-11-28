@@ -344,7 +344,7 @@ final class ContentBank {
     }
 
     /** 把单次超时压到不超过剩余预算，返回毫秒；剩余不足 1 秒时返回 0。 */
-    private static int timeoutWithin(long deadline, int limit) {
+    static int timeoutWithin(long deadline, int limit) {
         long remaining = deadline - System.currentTimeMillis();
         if (remaining < 1000) {
             return 0;

@@ -1190,7 +1190,7 @@ public class SiemensCheckInTask extends CheckInTask {
     }
 
     /** 从返回里尽量解析本次抽到的西币数，解析不出按 0 处理。 */
-    private static int coinAmount(JSONObject prize) {
+    static int coinAmount(JSONObject prize) {
         for (String key : new String[]{"awardCoin", "coin", "awardValue", "awardNum"}) {
             Integer value = prize.getInt(key);
             if (value != null && value > 0) {
@@ -1382,7 +1382,7 @@ public class SiemensCheckInTask extends CheckInTask {
         return anchors;
     }
 
-    private static Set<String> bigrams(String text) {
+    static Set<String> bigrams(String text) {
         String cleaned = text.replaceAll("[\\s\\p{Punct}，。！？、；：“”（）【】《》]", "");
         Set<String> pairs = new HashSet<>();
         for (int i = 0; i + 2 <= cleaned.length(); i++) {
@@ -1671,7 +1671,7 @@ public class SiemensCheckInTask extends CheckInTask {
         return union.isEmpty() ? 0 : (double) intersection.size() / union.size();
     }
 
-    private static Set<String> shingles(String text) {
+    static Set<String> shingles(String text) {
         String cleaned = text.replaceAll("\\s+", "");
         Set<String> set = new HashSet<>();
         for (int i = 0; i + 3 <= cleaned.length(); i++) {
@@ -1888,7 +1888,7 @@ public class SiemensCheckInTask extends CheckInTask {
     }
 
     /** 取首页上的用户名和西币，用 Jsoup 解析，失败返回 null。 */
-    private static String elementText(String html, String selector) {
+    static String elementText(String html, String selector) {
         try {
             org.jsoup.nodes.Element element = org.jsoup.Jsoup.parse(html).selectFirst(selector);
             return element == null ? null : element.text();
@@ -2128,7 +2128,7 @@ public class SiemensCheckInTask extends CheckInTask {
         return matcher.find() ? matcher.group(1) : null;
     }
 
-    private static boolean containsHan(String value) {
+    static boolean containsHan(String value) {
         for (int i = 0; i < value.length(); i++) {
             if (value.charAt(i) >= 0x4E00) {
                 return true;
@@ -2137,7 +2137,7 @@ public class SiemensCheckInTask extends CheckInTask {
         return false;
     }
 
-    private static Integer parseIntOrNull(String value) {
+    static Integer parseIntOrNull(String value) {
         try {
             return StrUtil.isBlank(value) ? null : Integer.valueOf(value.trim());
         } catch (NumberFormatException e) {

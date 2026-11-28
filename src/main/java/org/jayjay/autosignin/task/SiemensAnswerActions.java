@@ -587,7 +587,7 @@ final class SiemensAnswerActions {
         List<String> candidates = unsolvedQuestions(1);
         return candidates.isEmpty() ? null : candidates.get(0).substring(0, candidates.get(0).indexOf('-'));
     }
-    private static JSONArray questionList(JSONObject body) {
+    static JSONArray questionList(JSONObject body) {
         return body == null ? null : body.getJSONArray("QuestionListForNewList");
     }
 }

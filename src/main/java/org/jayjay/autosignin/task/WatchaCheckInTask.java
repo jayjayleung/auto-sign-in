@@ -323,7 +323,7 @@ public class WatchaCheckInTask extends CheckInTask {
         return increase > 0 && increase != checkInReward ? increase : null;
     }
 
-    private static String rewardSuffix(Integer reward) {
+    static String rewardSuffix(Integer reward) {
         return reward != null && reward > 0 ? "，获得 " + reward + " 瓜子" : "";
     }
 
@@ -903,7 +903,7 @@ public class WatchaCheckInTask extends CheckInTask {
         }
     }
 
-    private static boolean containsChinese(String text) {
+    static boolean containsChinese(String text) {
         for (int index = 0; index < text.length(); index++) {
             if (Character.UnicodeScript.of(text.charAt(index)) == Character.UnicodeScript.HAN) {
                 return true;
@@ -1336,7 +1336,7 @@ public class WatchaCheckInTask extends CheckInTask {
         }
     }
 
-    private static Set<Integer> recommendedIds(JSONObject daily) {
+    static Set<Integer> recommendedIds(JSONObject daily) {
         Set<Integer> ids = new LinkedHashSet<>();
         JSONObject state = daily == null ? null : daily.getJSONObject("state");
         JSONArray products = state == null ? null : state.getJSONArray("product_ids");
@@ -1368,14 +1368,14 @@ public class WatchaCheckInTask extends CheckInTask {
         return loaded;
     }
 
-    private static boolean reviewFinished(JSONObject quest) {
+    static boolean reviewFinished(JSONObject quest) {
         String status = quest.getStr("status");
         return boolValue(quest.getJSONObject("state"), "reviewed")
                 || "completed".equals(status)
                 || "claimable".equals(status);
     }
 
-    private static boolean isClosed(String status) {
+    static boolean isClosed(String status) {
         return "paused".equals(status) || "expired".equals(status) || "locked".equals(status);
     }
 
@@ -1387,7 +1387,7 @@ public class WatchaCheckInTask extends CheckInTask {
         return baseUrl + "/api/v2/quests/" + questId + suffix;
     }
 
-    private static JSONObject claimBody(JSONObject quest) {
+    static JSONObject claimBody(JSONObject quest) {
         JSONObject body = JSONUtil.createObj();
         long instanceId = longValue(quest, "quest_instance_id");
         if (instanceId > 0) {
@@ -1397,7 +1397,7 @@ public class WatchaCheckInTask extends CheckInTask {
     }
 
 
-    private static String categoryText(JSONObject product) {
+    static String categoryText(JSONObject product) {
         JSONArray categories = product.getJSONArray("categories");
         if (categories == null) {
             return "";
@@ -1489,7 +1489,7 @@ public class WatchaCheckInTask extends CheckInTask {
         return request.headerMap(headers, true).disableCookie().timeout(REQUEST_TIMEOUT);
     }
 
-    private static boolean sendsBody(HttpRequest request) {
+    static boolean sendsBody(HttpRequest request) {
         if (request == null || request.getMethod() == null) {
             return false;
         }
@@ -1538,7 +1538,7 @@ public class WatchaCheckInTask extends CheckInTask {
         return headers;
     }
 
-    private static boolean boolValue(JSONObject object, String key) {
+    static boolean boolValue(JSONObject object, String key) {
         if (object == null) {
             return false;
         }
@@ -1556,11 +1556,11 @@ public class WatchaCheckInTask extends CheckInTask {
         return "true".equalsIgnoreCase(text) || "1".equals(text);
     }
 
-    private static int numberValue(JSONObject object, String key) {
+    static int numberValue(JSONObject object, String key) {
         return intValue(object == null ? null : object.get(key));
     }
 
-    private static int intValue(Object value) {
+    static int intValue(Object value) {
         if (value instanceof Number) {
             return ((Number) value).intValue();
         }
@@ -1574,7 +1574,7 @@ public class WatchaCheckInTask extends CheckInTask {
         }
     }
 
-    private static long longValue(JSONObject object, String key) {
+    static long longValue(JSONObject object, String key) {
         if (object == null || object.get(key) == null) {
             return 0L;
         }
@@ -1589,7 +1589,7 @@ public class WatchaCheckInTask extends CheckInTask {
         }
     }
 
-    private static String sanitize(String value) {
+    static String sanitize(String value) {
         String text = value.replaceAll("[\\r\\n<>]+", " ").trim();
         return text.length() > 100 ? text.substring(0, 100) + "..." : text;
     }

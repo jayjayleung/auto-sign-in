@@ -227,7 +227,7 @@ final class SiemensPipeline {
      * 三个容器的启动时间只差一两分钟，不认领的话后启动的会挑中同一问题，
      * 结果提问最晚的账号反而没人答，闭环又断在另一头。
      */
-    private static boolean claimedByOther(JSONObject round, String myUid) {
+    static boolean claimedByOther(JSONObject round, String myUid) {
         if (Boolean.TRUE.equals(round.getBool("answerFailed"))) {
             // 认领方明确失败过，今天让给别人试一次。
             return false;
@@ -279,7 +279,7 @@ final class SiemensPipeline {
     }
 
     /** 问题问出来太久就不再等兄弟账号回答：站点采纳期有限，列表里也早翻不到它了。 */
-    private static boolean isStaleToAnswer(JSONObject round) {
+    static boolean isStaleToAnswer(JSONObject round) {
         String askedAt = round == null ? null : round.getStr("askedAt");
         if (StrUtil.isBlank(askedAt)) {
             // 老记录没写日期时按还能试处理，最多多打一次请求。
@@ -704,7 +704,7 @@ final class SiemensPipeline {
         return page != null && page.body.contains("data-currentuseriscomment='True'");
     }
 
-    private static boolean alreadyCommented(JSONObject round, String uid) {
+    static boolean alreadyCommented(JSONObject round, String uid) {
         JSONArray commentedBy = round.getJSONArray("commentedBy");
         if (commentedBy == null) {
             return false;
@@ -1022,7 +1022,7 @@ final class SiemensPipeline {
         StateStore.of(file.getParent()).writeAtomic(file, store.toString());
     }
 
-    private static JSONObject findRound(JSONArray rounds, String qid) {
+    static JSONObject findRound(JSONArray rounds, String qid) {
         for (int i = 0; i < rounds.size(); i++) {
             JSONObject round = rounds.getJSONObject(i);
             if (round != null && qid.equals(round.getStr("qid"))) {

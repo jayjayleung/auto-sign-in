@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class SiemensCheckInTaskTest {
@@ -1938,5 +1939,46 @@ public class SiemensCheckInTaskTest {
         store.set("rounds", rounds);
         store.set("siblingComments", JSONUtil.createObj());
         java.nio.file.Files.write(file, store.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void 剩余预算不足一秒时不再发请求() {
+        long deadline = System.currentTimeMillis() + 500;
+
+        assertEquals("窗口太短，发出去也必然超时，不如直接放弃",
+                0, ContentBank.timeoutWithin(deadline, 60000));
+    }
+
+    @Test
+    public void 超时取预算与上限的较小值() {
+        long farDeadline = System.currentTimeMillis() + 300000;
+
+        assertEquals("剩余预算充足时用传入的上限", 60000,
+                ContentBank.timeoutWithin(farDeadline, 60000));
+
+        long nearDeadline = System.currentTimeMillis() + 5000;
+        int timeout = ContentBank.timeoutWithin(nearDeadline, 60000);
+        assertTrue("预算不足时按剩余时间切，实际 " + timeout, timeout > 0 && timeout <= 5000);
+    }
+
+    @Test
+    public void 预算已过期时返回零() {
+        long past = System.currentTimeMillis() - 10000;
+
+        assertEquals(0, ContentBank.timeoutWithin(past, 60000));
+    }
+
+    @Test
+    public void 从接口返回里取出待答问题列表() {
+        JSONObject body = JSONUtil.parseObj(
+                "{\"QuestionListForNewList\":[{\"Q_ID\":\"359702\"}]}");
+
+        assertEquals("359702", SiemensAnswerActions.questionList(body).getJSONObject(0).getStr("Q_ID"));
+    }
+
+    @Test
+    public void 没有列表字段时返回null() {
+        assertNull(SiemensAnswerActions.questionList(JSONUtil.parseObj("{}")));
+        assertNull(SiemensAnswerActions.questionList(null));
     }
 }
