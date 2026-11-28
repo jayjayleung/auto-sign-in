@@ -650,28 +650,13 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("建议：", "人工看一眼账号，确认后清空 state/watcha-review-ledger.json 再恢复");
             return;
         }
-        LoadedProduct target = null;
-        Random pick = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(SHANGHAI), 733)));
-        if (pick.nextDouble() < doubleOption(OFF_QUEST_KEY, 0.15)) {
-            // 真人不是每天刚好写推荐位那个产品，偶尔评一个自己顺手用到的
-            target = randomReviewedProduct(token, run);
-        }
-        boolean fromQuest = target != null;
-        if (target == null) {
-            for (int id : recommendedIds(daily)) {
-                LoadedProduct product = loadProduct(token, id, run);
-                pause.quick();
-                if (!reviewedByMe(token, id)) {
-                    target = product;
-                    break;
-                }
-            }
-        }
-        if (target == null) {
+        ReviewTarget picked = pickReviewTarget(token, daily, run);
+        if (picked == null) {
             run.block.addLine("今日猹评：推荐产品都已评过");
             return;
         }
-        if (!fromQuest) {
+        LoadedProduct target = picked.product;
+        if (!picked.fromQuest) {
             run.block.addLine("今日猹评：写的是普通产品（今日任务奖励不领）");
         }
         WatchaReviewPlan.Persona persona = WatchaReviewPlan.Persona.of(environment.get(PERSONA_KEY));
@@ -686,29 +671,14 @@ public class WatchaCheckInTask extends CheckInTask {
             return;
         }
         System.out.println("[观猹] 猹评计划：" + plan + "，产品 " + sanitize(target.name));
-        // 浏览器模式下一次访问就够：页面事实和截图一起拿；纯 HTTP 模式才退回单抓页面
-        WatchaTrialProbe.Record trial;
-        File shot = null;
-        if (browserTransport != null) {
-            File target1 = new File(trialDir(), "shot-" + target.id + "-" + System.currentTimeMillis() + ".png");
-            WatchaBrowserTransport.TrialCapture capture = browserTransport.captureTrial(target.websiteUrl,
-                    optionEnabled(SHOT_KEY, new MessageBlock()) ? target1 : null);
-            if (capture == null) {
-                trial = WatchaTrialProbe.probe(target.websiteUrl);
-                System.out.println("[观猹] 浏览器采集失败，退回 HTTP 抓取");
-            } else {
-                trial = capture.record;
-                shot = capture.screenshot;
-            }
-        } else {
-            trial = WatchaTrialProbe.probe(target.websiteUrl);
-        }
-        if (!trial.ok) {
-            System.out.println("[观猹] 官网页面没取到：" + trial.failure);
+        TrialCapture trial = captureTrial(target);
+        File shot = trial.screenshot;
+        if (!trial.record.ok) {
+            System.out.println("[观猹] 官网页面没取到：" + trial.record.failure);
         }
         pause.betweenActions();
         WatchaAiCopywriter.DraftResult draft = copywriter.writeReview(
-                target.name, target.slogan, target.categories, target.description, trial.promptText(), plan);
+                target.name, target.slogan, target.categories, target.description, trial.record.promptText(), plan);
         if (!draft.ok()) {
             run.block.addLine("今日猹评：已跳过");
             run.block.addLine("原因：", safeMessage(draft.failure));
@@ -719,8 +689,8 @@ public class WatchaCheckInTask extends CheckInTask {
         if (plan.image) {
             // 优先级：本次试用截图 → 产品官网首图 → 平台封面
             images = uploadScreenshot(shot, token, target);
-            if (images.isEmpty() && trial.ok && StrUtil.isNotBlank(trial.imageUrl)) {
-                images = mirrorImage(token, trial.imageUrl, target.id);
+            if (images.isEmpty() && trial.record.ok && StrUtil.isNotBlank(trial.record.imageUrl)) {
+                images = mirrorImage(token, trial.record.imageUrl, target.id);
             }
             if (images.isEmpty() && StrUtil.isNotBlank(target.imageUrl)) {
                 images = mirrorImage(token, target.imageUrl, target.id);
@@ -748,9 +718,79 @@ public class WatchaCheckInTask extends CheckInTask {
         } else {
             System.out.println("[观猹] 猹评提交成功，但列表里还没查到（服务端可能有延迟）");
         }
-        run.trialSummary = trial.ok ? trial.summary : "";
+        run.trialSummary = trial.record.ok ? trial.record.summary : "";
         run.block.addLine("今日猹评：已发布 ", sanitize(target.name), "（", plan.toString(), "）");
         System.out.println("[观猹] 已发布猹评：" + sanitize(target.name) + "（" + plan + "）");
+    }
+
+    /**
+     * 采集官网事实与试用截图。
+     * <p>
+     * 浏览器模式下一次访问就够：页面事实和截图一起拿；纯 HTTP 模式只能单抓页面，
+     * 截图留空。浏览器采集失败时自动退回 HTTP 抓取——宁可没有截图，
+     * 也不能因为采集出问题就整天不写。
+     */
+    private TrialCapture captureTrial(LoadedProduct target) {
+        if (browserTransport == null) {
+            return new TrialCapture(WatchaTrialProbe.probe(target.websiteUrl), null);
+        }
+        File shot = new File(trialDir(),
+                "shot-" + target.id + "-" + System.currentTimeMillis() + ".png");
+        WatchaBrowserTransport.TrialCapture capture = browserTransport.captureTrial(
+                target.websiteUrl, optionEnabled(SHOT_KEY, new MessageBlock()) ? shot : null);
+        if (capture == null) {
+            System.out.println("[观猹] 浏览器采集失败，退回 HTTP 抓取");
+            return new TrialCapture(WatchaTrialProbe.probe(target.websiteUrl), null);
+        }
+        return new TrialCapture(capture.record, capture.screenshot);
+    }
+
+    /** 采集结果：页面事实 + 可能有的截图。 */
+    private static final class TrialCapture {
+        private final WatchaTrialProbe.Record record;
+        private final File screenshot;
+
+        private TrialCapture(WatchaTrialProbe.Record record, File screenshot) {
+            this.record = record;
+            this.screenshot = screenshot;
+        }
+    }
+
+    /**
+     * 挑今天要写猹评的产品。
+     * <p>
+     * 优先级：先按概率挑一个「自己顺手用过的」（真人不是每天刚好写推荐位那个产品），
+     * 再退回到今日推荐列表里第一个还没评过的。
+     * <p>
+     * 返回 null 表示推荐位全都评过了，调用方据此收尾。
+     */
+    private ReviewTarget pickReviewTarget(String token, JSONObject daily, QuestRun run) {
+        Random pick = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(SHANGHAI), 733)));
+        if (pick.nextDouble() < doubleOption(OFF_QUEST_KEY, 0.15)) {
+            LoadedProduct product = randomReviewedProduct(token, run);
+            if (product != null) {
+                return new ReviewTarget(product, true);
+            }
+        }
+        for (int id : recommendedIds(daily)) {
+            LoadedProduct product = loadProduct(token, id, run);
+            pause.quick();
+            if (!reviewedByMe(token, id)) {
+                return new ReviewTarget(product, false);
+            }
+        }
+        return null;
+    }
+
+    /** 选中的产品，以及它是否来自「顺手用过的」那条路径（决定通知里要不要提示不领奖励）。 */
+    private static final class ReviewTarget {
+        private final LoadedProduct product;
+        private final boolean fromQuest;
+
+        private ReviewTarget(LoadedProduct product, boolean fromQuest) {
+            this.product = product;
+            this.fromQuest = fromQuest;
+        }
     }
 
     /**
