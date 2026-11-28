@@ -55,6 +55,7 @@ public class TiDbCheckInTask extends CheckInTask {
             if (mode == null) {
                 System.err.println("[TiDB] TIDB_LOGIN_MODE 仅支持 password 或 cookie");
                 addMessage("TiDB 签到失败，请查看日志");
+                markFailed();
                 return this;
             }
             if (LOGIN_MODE_COOKIE.equals(mode)) {
@@ -65,6 +66,7 @@ public class TiDbCheckInTask extends CheckInTask {
         } catch (Exception e) {
             e.printStackTrace();
             addMessage("TiDB 签到失败，请查看日志");
+            markFailed();
         }
         return this;
     }
@@ -75,6 +77,7 @@ public class TiDbCheckInTask extends CheckInTask {
         if (StrUtil.isBlank(tidbUsername) || StrUtil.isBlank(tidbPassword)) {
             System.out.println("[TiDB] 用户名或密码未配置，跳过签到");
             enabled = false;
+            markSkipped();
             return;
         }
         System.out.println("[TiDB] 开始登录");
@@ -89,6 +92,7 @@ public class TiDbCheckInTask extends CheckInTask {
         if (!loginRes.isOk()) {
             System.err.println("[TiDB] 登录失败，HTTP " + loginRes.getStatus());
             addMessage("TiDB 签到失败，请查看日志");
+            markFailed();
             return;
         }
 
@@ -102,6 +106,7 @@ public class TiDbCheckInTask extends CheckInTask {
         if (StrUtil.isBlank(cookieHeader)) {
             System.out.println("[TiDB] Cookie 未配置，跳过签到");
             enabled = false;
+            markSkipped();
             return;
         }
         List<HttpCookie> cookies = parseCookies(cookieHeader);
@@ -109,6 +114,7 @@ public class TiDbCheckInTask extends CheckInTask {
         if (StrUtil.isBlank(csrfToken)) {
             System.err.println("[TiDB] Cookie 缺少 csrftoken");
             addMessage("TiDB 签到失败，请查看日志");
+            markFailed();
             return;
         }
         System.out.println("[TiDB] 使用 Cookie 继续签到");

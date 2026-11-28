@@ -63,6 +63,7 @@ public class YunqiaoCheckInTask extends CheckInTask {
         if (CollUtil.isEmpty(accounts)) {
             System.out.println("[云桥] 账号未配置，跳过签到");
             enabled = false;
+            markSkipped();
             return this;
         }
 
@@ -83,6 +84,7 @@ public class YunqiaoCheckInTask extends CheckInTask {
                 System.err.println("[云桥] 账号 " + account.index + " 签到失败：" + error);
                 appendMessageLine(message, "签到结果：签到失败");
                 appendMessageLine(message, "原因：", error);
+                markFailed();
             }
             addMessage(message);
         }

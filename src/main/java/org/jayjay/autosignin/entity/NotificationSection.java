@@ -2,7 +2,6 @@ package org.jayjay.autosignin.entity;
 
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
-import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
@@ -13,12 +12,32 @@ import java.util.List;
  */
 @Data
 @NoArgsConstructor
-@AllArgsConstructor
 public class NotificationSection {
 
     private String title;
 
     private List<MessageBlock> blocks;
+
+    /**
+     * 本次运行的结果状态。
+     * <p>
+     * 缺省为 {@link SiteResult#OK}，这样尚未改造的站点行为不变。
+     * 统计异常数只看这个字段，不再从文案里猜。
+     */
+    private SiteResult result = SiteResult.OK;
+
+    public NotificationSection(String title, List<MessageBlock> blocks) {
+        this.title = title;
+        this.blocks = blocks;
+        this.result = SiteResult.OK;
+    }
+
+    /** 带状态的构造，任务按本项结果显式声明。 */
+    public NotificationSection(String title, List<MessageBlock> blocks, SiteResult result) {
+        this.title = title;
+        this.blocks = blocks;
+        this.result = result == null ? SiteResult.OK : result;
+    }
 
     /**
      * 只有标题和至少一个非空消息块同时存在时，该任务结果才参与通知。
@@ -27,5 +46,10 @@ public class NotificationSection {
         return StrUtil.isNotBlank(title)
                 && CollUtil.isNotEmpty(blocks)
                 && blocks.stream().anyMatch(block -> block != null && !block.isBlank());
+    }
+
+    /** 本次是否失败；判空的旧数据按成功处理。 */
+    public boolean failed() {
+        return result == SiteResult.FAILED;
     }
 }

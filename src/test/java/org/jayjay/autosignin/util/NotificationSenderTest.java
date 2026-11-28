@@ -4,6 +4,7 @@ import cn.hutool.json.JSONObject;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.MessageLine;
 import org.jayjay.autosignin.entity.NotificationSection;
+import org.jayjay.autosignin.entity.SiteResult;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -46,13 +47,49 @@ public class NotificationSenderTest {
         MessageBlock failed = MessageBlock.text("签到失败：用户名或密码错误");
 
         assertEquals("签到结果", sender.buildTitle(Collections.singletonList(
-                new NotificationSection("云桥签到", Collections.singletonList(ok)))));
+                new NotificationSection("云桥签到", Collections.singletonList(ok), SiteResult.OK))));
         assertEquals("签到结果（1 个异常）", sender.buildTitle(java.util.Arrays.asList(
-                new NotificationSection("云桥签到", Collections.singletonList(ok)),
-                new NotificationSection("西门子签到", Collections.singletonList(failed)))));
+                new NotificationSection("云桥签到", Collections.singletonList(ok), SiteResult.OK),
+                new NotificationSection("西门子签到", Collections.singletonList(failed), SiteResult.FAILED))));
         assertEquals("签到结果（2 个异常）", sender.buildTitle(java.util.Arrays.asList(
-                new NotificationSection("云桥签到", Collections.singletonList(failed)),
-                new NotificationSection("西门子签到", Collections.singletonList(failed)))));
+                new NotificationSection("云桥签到", Collections.singletonList(failed), SiteResult.FAILED),
+                new NotificationSection("西门子签到", Collections.singletonList(failed), SiteResult.FAILED))));
+    }
+
+    /**
+     * 判定的依据是状态而不是文案：改了措辞也必须还是「无异常」。
+     * 这条是改造前做不到的——那时只要正文里出现「失败」两个字就会被计入。
+     */
+    @Test
+    public void 文案出现失败字样但状态正常时不计入异常() {
+        NotificationSender sender = new NotificationSender();
+        NotificationSection section = new NotificationSection("永洪签到",
+                Collections.singletonList(MessageBlock.text("未能确认今日是否已发帖，继续发布")),
+                SiteResult.OK);
+
+        assertEquals("签到结果", sender.buildTitle(Collections.singletonList(section)));
+    }
+
+    /** 反过来：状态是 FAILED 时，正文完全不含「失败」也要计入。 */
+    @Test
+    public void 状态失败但文案不含失败字样时仍然计入异常() {
+        NotificationSender sender = new NotificationSender();
+        NotificationSection section = new NotificationSection("永洪签到",
+                Collections.singletonList(MessageBlock.text("Cookie 已过期")),
+                SiteResult.FAILED);
+
+        assertEquals("签到结果（1 个异常）", sender.buildTitle(Collections.singletonList(section)));
+    }
+
+    /** 主动跳过既不算成功也不算失败，不能计入异常数。 */
+    @Test
+    public void 跳过状态不计入异常() {
+        NotificationSender sender = new NotificationSender();
+        NotificationSection section = new NotificationSection("西门子签到",
+                Collections.singletonList(MessageBlock.text("受站点每日主贴上限限制")),
+                SiteResult.SKIPPED);
+
+        assertEquals("签到结果", sender.buildTitle(Collections.singletonList(section)));
     }
 
     @Test

@@ -74,6 +74,7 @@ public class MoDbCheckInTask extends CheckInTask {
             if (StrUtil.isBlank(modbUsername) || StrUtil.isBlank(modbPassword)) {
                 System.out.println("[墨天轮] 用户名或密码未配置，跳过签到");
                 enabled = false;
+                markSkipped();
                 return this;
             }
             modbUsername = modbUsername.trim();
@@ -82,6 +83,7 @@ public class MoDbCheckInTask extends CheckInTask {
             JSONObject profile = openSession(modbUsername, modbPassword);
             if (profile == null) {
                 addMessage("墨天轮签到失败，请查看日志");
+                markFailed();
                 return this;
             }
             fillProfileMessages(profile);
@@ -97,6 +99,7 @@ public class MoDbCheckInTask extends CheckInTask {
         } catch (Exception e) {
             e.printStackTrace();
             addMessage("墨天轮签到失败，请查看日志");
+            markFailed();
         }
         return this;
     }

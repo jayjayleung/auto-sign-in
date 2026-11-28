@@ -382,6 +382,7 @@ public class SiemensCheckInTask extends CheckInTask {
             if (!siemensEnabled()) {
                 System.out.println("[西门子] 已按配置关闭，跳过签到");
                 enabled = false;
+                markSkipped();
                 return this;
             }
             System.out.println("[西门子] 签到任务开始");
@@ -390,15 +391,18 @@ public class SiemensCheckInTask extends CheckInTask {
             if (StrUtil.isBlank(username) || StrUtil.isBlank(password)) {
                 System.out.println("[西门子] 用户名或密码未配置，跳过签到");
                 enabled = false;
+                markSkipped();
                 return this;
             }
             String failure = execute(username.trim(), password);
             if (failure != null) {
                 addMessage("签到失败：" + failure);
+                markFailed();
             }
         } catch (Exception e) {
             e.printStackTrace();
             addMessage("西门子签到失败，请查看日志");
+            markFailed();
         }
         System.out.println("[西门子] 签到任务结束");
         return this;

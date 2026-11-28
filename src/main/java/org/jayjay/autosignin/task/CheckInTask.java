@@ -7,6 +7,7 @@ import lombok.Data;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.MessageLine;
 import org.jayjay.autosignin.entity.NotificationSection;
+import org.jayjay.autosignin.entity.SiteResult;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -31,6 +32,14 @@ public abstract class CheckInTask {
 
     /** 当前任务是否启用；缺少必要配置时会关闭该任务的通知分组。 */
     boolean enabled = true;
+
+    /**
+     * 本次运行的结果状态，由任务在 {@code run()} 里显式声明。
+     * <p>
+     * 默认 {@link SiteResult#OK}，所以尚未改造的站点行为不变。
+     * 统计异常数只看这个字段，不再从中文文案里猜——文案可以随便改。
+     */
+    SiteResult result = SiteResult.OK;
 
 
     public abstract CheckInTask run() throws IOException, InterruptedException;
@@ -126,14 +135,40 @@ public abstract class CheckInTask {
      * 返回当前任务可发送的通知分组；未启用的任务返回空分组并跳过通知。
      */
     public NotificationSection getNotificationSection() {
-        return enabled ? buildNotificationSection() : new NotificationSection();
+        if (!enabled) {
+            return new NotificationSection();
+        }
+        NotificationSection section = buildNotificationSection();
+        // 结果状态以任务声明的为准：子类可能重写标题，但不该忘记带上状态。
+        if (section != null) {
+            section.setResult(result);
+        }
+        return section;
     }
 
     /**
      * 将当前任务标题和消息块组装为通知结果，子类可覆盖标题。
      */
     public NotificationSection buildNotificationSection() {
-        return new NotificationSection("签到", messageBlocks);
+        return new NotificationSection("签到", messageBlocks, result);
+    }
+
+    /**
+     * 标记本次运行失败。文案照旧由调用方给，状态在这里显式声明。
+     */
+    protected void markFailed() {
+        result = SiteResult.FAILED;
+    }
+
+    /**
+     * 标记本次被主动跳过：额度受限、没有合适目标、按配置关闭。
+     * <p>
+     * 与失败的区别是不计入异常数、也不该触发连续失败熔断。
+     */
+    protected void markSkipped() {
+        if (result != SiteResult.FAILED) {
+            result = SiteResult.SKIPPED;
+        }
     }
 
     /**

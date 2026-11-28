@@ -227,7 +227,7 @@ public final class RunHistory {
         return json;
     }
 
-    /** 与通知标题的判定保持一致：含「失败」的分组记一次异常。 */
+    /** 与通知标题的判定保持一致：状态为 {@link SiteResult#FAILED} 的分组记一次异常。 */
     private static int exceptionCount(List<NotificationSection> sections) {
         if (sections == null) {
             return 0;
@@ -237,12 +237,8 @@ public final class RunHistory {
             if (section == null || !section.hasContent()) {
                 continue;
             }
-            for (MessageBlock block : section.getBlocks()) {
-                String text = block == null ? "" : block.toPlainText();
-                if (text.contains("失败")) {
-                    failed++;
-                    break;
-                }
+            if (section.failed()) {
+                failed++;
             }
         }
         return failed;

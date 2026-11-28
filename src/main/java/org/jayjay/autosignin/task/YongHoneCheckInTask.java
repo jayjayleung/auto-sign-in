@@ -81,6 +81,7 @@ public class YongHoneCheckInTask extends CheckInTask {
             if (StrUtil.isBlank(yhUsername) || StrUtil.isBlank(yhPassword)) {
                 System.out.println("[永洪] 用户名或密码未配置，跳过签到");
                 enabled = false;
+                markSkipped();
                 return this;
             }
 
@@ -231,6 +232,7 @@ public class YongHoneCheckInTask extends CheckInTask {
                 clearMessages();
                 if (retryCount >= maxRetries) {
                     addMessage("永洪签到失败，请查看日志");
+                    markFailed();
                 }
             }
         }
@@ -567,6 +569,7 @@ public class YongHoneCheckInTask extends CheckInTask {
         } catch (Exception e) {
             e.printStackTrace();
             addMessage(title, "帖发布失败");
+            markFailed();
         }
     }
 
@@ -616,6 +619,7 @@ public class YongHoneCheckInTask extends CheckInTask {
         } catch (Exception e) {
             e.printStackTrace();
             addMessage("签到帖发布失败");
+            markFailed();
         }
     }
 

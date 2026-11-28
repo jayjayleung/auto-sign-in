@@ -5,6 +5,7 @@ import cn.hutool.json.JSONObject;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.MessageLine;
 import org.jayjay.autosignin.entity.NotificationSection;
+import org.jayjay.autosignin.entity.SiteResult;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -43,9 +44,11 @@ public class RunHistoryTest {
         List<NotificationSection> sections = Arrays.asList(
                 new NotificationSection("西门子签到", Collections.singletonList(
                         new MessageBlock().addLine("签到成功").addLine(
-                                new MessageLine().append("西币：").appendBold("153")))),
+                                new MessageLine().append("西币：").appendBold("153"))),
+                        SiteResult.OK),
                 new NotificationSection("云桥签到", Collections.singletonList(
-                        new MessageBlock().addLine("账号 1 签到失败：Cookie 失效"))));
+                        new MessageBlock().addLine("账号 1 签到失败：Cookie 失效")),
+                        SiteResult.FAILED));
 
         Instant started = Instant.now();
         Path file = RunHistory.record(stateDir, sections, started, started.plusSeconds(158));

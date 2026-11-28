@@ -27,20 +27,15 @@ public class NotificationSender {
     /**
      * 通知标题。默认固定为「签到结果」，有站点失败时追加异常数，
      * 这样锁屏上也能看出今天要不要点开排查。
+     * <p>
+     * 判定只看 {@link NotificationSection#failed()}，与文案无关。
      */
     String buildTitle(List<NotificationSection> sections) {
         int failed = 0;
         if (sections != null) {
             for (NotificationSection section : sections) {
-                if (!section.hasContent()) {
-                    continue;
-                }
-                for (org.jayjay.autosignin.entity.MessageBlock block : section.getBlocks()) {
-                    String text = block == null ? "" : block.toPlainText();
-                    if (text.contains("失败")) {
-                        failed++;
-                        break;
-                    }
+                if (section != null && section.hasContent() && section.failed()) {
+                    failed++;
                 }
             }
         }

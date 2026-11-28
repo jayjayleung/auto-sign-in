@@ -197,6 +197,7 @@ public class WatchaCheckInTask extends CheckInTask {
         if (StrUtil.isBlank(username) && StrUtil.isBlank(password)) {
             System.out.println("[观猹] 账号未配置，跳过签到");
             enabled = false;
+            markSkipped();
             return this;
         }
         if (StrUtil.isBlank(username) || StrUtil.isBlank(password)) {
@@ -204,6 +205,7 @@ public class WatchaCheckInTask extends CheckInTask {
             addMessage(new MessageBlock()
                     .addLine("签到结果：已跳过")
                     .addLine("原因：用户名或密码配置不完整"));
+            markSkipped();
             return this;
         }
 
@@ -218,6 +220,7 @@ public class WatchaCheckInTask extends CheckInTask {
             addMessage(new MessageBlock()
                     .addLine("签到结果：签到失败")
                     .addLine("原因：", error));
+            markFailed();
             System.out.println("[观猹] 签到任务结束");
             return this;
         }
@@ -233,6 +236,7 @@ public class WatchaCheckInTask extends CheckInTask {
             addMessage(new MessageBlock()
                     .addLine("签到结果：签到失败")
                     .addLine("原因：", error));
+            markFailed();
         }
         completeQuests(token);
         reportGuazi(token, checkIn, checkInSlot, guaziBefore);
