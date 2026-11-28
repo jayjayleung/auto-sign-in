@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
@@ -39,7 +40,7 @@ public class YunqiaoCheckInTask extends CheckInTask {
     private final String checkInUrl;
 
     public YunqiaoCheckInTask() {
-        this(System.getenv(), DEFAULT_API_BASE_URL, DEFAULT_POINTS_BASE_URL);
+        this(Options.fromEnvironment().asMap(), DEFAULT_API_BASE_URL, DEFAULT_POINTS_BASE_URL);
     }
 
     YunqiaoCheckInTask(Map<String, String> environment, String apiBaseUrl, String pointsBaseUrl) {

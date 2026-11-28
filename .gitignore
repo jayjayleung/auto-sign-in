@@ -23,8 +23,9 @@ target/
 !.env.example
 !.env.dashboard.example
 docker-compose.yml
-# 容器持久化目录：会话文件、每日任务去重标记
-state/
+# 容器持久化目录：会话文件、每日任务去重标记。
+# 必须带前导斜杠，否则会连 org/jayjay/autosignin/state/ 这个 Java 包一起忽略掉。
+/state/
 ### NetBeans ###
 /nbproject/private/
 /nbbuild/

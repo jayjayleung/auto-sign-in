@@ -1,6 +1,7 @@
 package org.jayjay.autosignin.task;
 
 import cn.hutool.core.util.StrUtil;
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 
@@ -625,12 +626,8 @@ final class SiemensForumActions {
         }
         streak = allRejected ? streak + 1 : 0;
         if (file != null) {
-            try {
-                Files.createDirectories(file.getParent());
-                Files.write(file, String.valueOf(streak).getBytes(StandardCharsets.UTF_8));
-            } catch (Exception e) {
-                // 写不进去只会导致下次提醒晚一天。
-            }
+            // 原子写：半截数字会让连败计数读成 0，提醒就永远不触发。
+            StateStore.of(file.getParent()).writeAtomic(file, String.valueOf(streak));
         }
         return streak;
     }

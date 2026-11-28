@@ -127,6 +127,83 @@ public class ArchitectureTest {
         assertTrue("entity 包应当没有任何内部依赖，实际引用了：" + dependencies, dependencies.isEmpty());
     }
 
+    /**
+     * 配置读取只允许出现在 {@code config.Options}。
+     * <p>
+     * 改造前 {@code System.getenv} 散在 12 个文件、21 处，同一个「留空取默认」
+     * 的语义被各站点各实现一遍，测试也只能靠改环境变量。收敛后新增调用点必须走 Options。
+     */
+    @Test
+    public void 环境变量只在配置入口读取() throws Exception {
+        List<String> offenders = new ArrayList<String>();
+        for (Path file : javaFiles(sourceRoot())) {
+            String source = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String relative = sourceRoot().relativize(file).toString().replace('\\', '/');
+            if (relative.endsWith("config/Options.java")) {
+                continue;
+            }
+            for (String line : source.split("\n")) {
+                String trimmed = line.trim();
+                // 注释里提到 System.getenv 是在解释历史，不算违规。
+                if (trimmed.startsWith("*") || trimmed.startsWith("//")) {
+                    continue;
+                }
+                if (trimmed.contains("System.getenv")) {
+                    offenders.add(relative);
+                    break;
+                }
+            }
+        }
+        if (!offenders.isEmpty()) {
+            fail("配置读取必须走 config.Options，以下文件直接读了环境变量：\n  "
+                    + String.join("\n  ", offenders));
+        }
+    }
+
+    /**
+     * 状态文件写入只允许经过 {@code state.StateStore.writeAtomic}。
+     * <p>
+     * 改造前有 14 处裸 {@code Files.write}，其中锁定探测与会话文件是非原子的：
+     * 写到一半被 kill 就留下半截 JSON，读回来当空处理，数据静默丢失。
+     */
+    @Test
+    public void 状态写入统一走原子写入口() throws Exception {
+        List<String> offenders = new ArrayList<String>();
+        for (Path file : javaFiles(sourceRoot())) {
+            String source = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            String relative = sourceRoot().relativize(file).toString().replace('\\', '/');
+            if (relative.endsWith("state/StateStore.java")) {
+                continue;
+            }
+            for (String line : source.split("\n")) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("*") || trimmed.startsWith("//")) {
+                    continue;
+                }
+                if (trimmed.contains("Files.write(")) {
+                    offenders.add(relative);
+                    break;
+                }
+            }
+        }
+        if (!offenders.isEmpty()) {
+            fail("状态写入必须走 StateStore.writeAtomic，以下文件有裸写：\n  "
+                    + String.join("\n  ", offenders));
+        }
+    }
+
+    /** 全部 main 源文件。 */
+    private static List<Path> javaFiles(Path root) throws IOException {
+        List<Path> files = new ArrayList<Path>();
+        try (java.util.stream.Stream<Path> stream = Files.walk(root)) {
+            stream.filter(path -> path.toString().endsWith(".java"))
+                    .filter(Files::isRegularFile)
+                    .sorted()
+                    .forEach(files::add);
+        }
+        return files;
+    }
+
     // ==================== 扫描 ====================
 
     /** 一处内部引用：哪个文件、属于哪个包、引用了哪个全限定类名。 */

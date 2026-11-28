@@ -8,6 +8,7 @@ import cn.hutool.extra.mail.MailUtil;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
 import cn.hutool.json.JSONObject;
+import org.jayjay.autosignin.config.Options;
 import org.jayjay.autosignin.entity.NotificationSection;
 
 import java.util.List;
@@ -15,14 +16,38 @@ import java.util.stream.Collectors;
 
 /**
  * 根据各通知渠道的配置发送签到结果，消息格式统一由 MessageRenderer 生成。
+ * <p>
+ * 渠道凭据通过构造函数注入：以前是 public 字段在初始化时直接读 {@code System.getenv}，
+ * 单元测试只能靠改环境变量或反射才能替换，也容易在日志里误打印。
  */
 public class NotificationSender {
 
-    public String EMAIL_USERNAME = System.getenv("EMAIL_USERNAME");
-    public String EMAIL_PASSWORD = System.getenv("EMAIL_PASSWORD");
-    public String EMAIL_TO = System.getenv("EMAIL_TO");
-    public String PUSH_PLUS_TOKEN = System.getenv("PUSH_PLUS_TOKEN");
-    public String SERVER_CHAN_TOKEN = System.getenv("SERVER_CHAN_TOKEN");
+    private final String emailUsername;
+    private final String emailPassword;
+    private final String emailTo;
+    private final String pushPlusToken;
+    private final String serverChanToken;
+
+    /** 生产入口：从进程环境变量读凭据。 */
+    public NotificationSender() {
+        this(Options.fromEnvironment());
+    }
+
+    /** 显式注入配置，测试与多实例场景用。 */
+    public NotificationSender(Options options) {
+        Options source = options == null ? Options.empty() : options;
+        this.emailUsername = source.text(EMAIL_USERNAME_KEY, "");
+        this.emailPassword = source.text(EMAIL_PASSWORD_KEY, "");
+        this.emailTo = source.text(EMAIL_TO_KEY, "");
+        this.pushPlusToken = source.text(PUSH_PLUS_TOKEN_KEY, "");
+        this.serverChanToken = source.text(SERVER_CHAN_TOKEN_KEY, "");
+    }
+
+    static final String EMAIL_USERNAME_KEY = "EMAIL_USERNAME";
+    static final String EMAIL_PASSWORD_KEY = "EMAIL_PASSWORD";
+    static final String EMAIL_TO_KEY = "EMAIL_TO";
+    static final String PUSH_PLUS_TOKEN_KEY = "PUSH_PLUS_TOKEN";
+    static final String SERVER_CHAN_TOKEN_KEY = "SERVER_CHAN_TOKEN";
 
     /**
      * 通知标题。默认固定为「签到结果」，有站点失败时追加异常数，
@@ -82,7 +107,7 @@ public class NotificationSender {
      */
     private String redact(String message) {
         String text = StrUtil.maxLength(message, 200);
-        for (String secret : new String[]{SERVER_CHAN_TOKEN, PUSH_PLUS_TOKEN, EMAIL_PASSWORD}) {
+        for (String secret : new String[]{serverChanToken, pushPlusToken, emailPassword}) {
             if (StrUtil.isNotBlank(secret) && secret.trim().length() >= 6) {
                 text = text.replace(secret, "***");
             }
@@ -95,7 +120,7 @@ public class NotificationSender {
      */
     public void sendEmail(List<NotificationSection> sections, String title) {
         System.out.println("[通知] 开始发送邮件通知");
-        if (StrUtil.isBlank(EMAIL_USERNAME) || StrUtil.isBlank(EMAIL_PASSWORD) || StrUtil.isBlank(EMAIL_TO)) {
+        if (StrUtil.isBlank(emailUsername) || StrUtil.isBlank(emailPassword) || StrUtil.isBlank(emailTo)) {
             System.out.println("[通知] 邮件通知未配置，跳过发送");
             return;
         }
@@ -111,11 +136,11 @@ public class NotificationSender {
         account.setSslEnable(true);
 //        account.setStarttlsEnable(true);
         account.setAuth(true);
-        account.setFrom(EMAIL_USERNAME);
-        account.setUser(EMAIL_USERNAME);
-        account.setPass(EMAIL_PASSWORD);
+        account.setFrom(emailUsername);
+        account.setUser(emailUsername);
+        account.setPass(emailPassword);
         String message = MessageRenderer.toHtml(sections);
-        MailUtil.send(account, CollUtil.toList(EMAIL_TO.split(",")),
+        MailUtil.send(account, CollUtil.toList(emailTo.split(",")),
                 title, message, true);
         System.out.println("[通知] 邮件通知发送成功");
     }
@@ -126,7 +151,7 @@ public class NotificationSender {
      */
     public void sendPushPlus(List<NotificationSection> sections, String title) {
         System.out.println("[通知] 开始发送 PushPlus 通知");
-        if (StrUtil.isBlank(PUSH_PLUS_TOKEN)) {
+        if (StrUtil.isBlank(pushPlusToken)) {
             System.out.println("[通知] PushPlus 通知未配置，跳过发送");
             return;
         }
@@ -146,7 +171,7 @@ public class NotificationSender {
 
     JSONObject createPushPlusBody(List<NotificationSection> sections, String title) {
         JSONObject body = new JSONObject();
-        body.set("token", PUSH_PLUS_TOKEN);
+        body.set("token", pushPlusToken);
         body.set("title", title);
         body.set("content", MessageRenderer.toMarkdown(sections));
         body.set("template", "markdown");
@@ -158,13 +183,13 @@ public class NotificationSender {
      */
     public void sendServerChan(List<NotificationSection> sections, String title) {
         System.out.println("[通知] 开始发送 Server酱通知");
-        if (StrUtil.isBlank(SERVER_CHAN_TOKEN)) {
+        if (StrUtil.isBlank(serverChanToken)) {
             System.out.println("[通知] Server酱通知未配置，跳过发送");
             return;
         }
-        String url = "https://sctapi.ftqq.com/" + SERVER_CHAN_TOKEN + ".send";
+        String url = "https://sctapi.ftqq.com/" + serverChanToken + ".send";
         JSONObject body = new JSONObject();
-//        body.set("token", SERVER_CHAN_TOKEN);
+//        body.set("token", serverChanToken);
         body.set("title", title);
         String message = MessageRenderer.toMarkdown(sections);
 //        System.out.println(message);
@@ -179,10 +204,10 @@ public class NotificationSender {
      * 从发件邮箱地址中提取 SMTP 域名。
      */
     public String extractDomain() {
-        if (EMAIL_USERNAME == null) {
+        if (emailUsername == null) {
             return null;
         }
-        return ReUtil.getGroup1("@([^@]+)$", EMAIL_USERNAME);
+        return ReUtil.getGroup1("@([^@]+)$", emailUsername);
     }
 
 }

@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
@@ -10,6 +11,7 @@ import lombok.EqualsAndHashCode;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.MessageLine;
 import org.jayjay.autosignin.entity.NotificationSection;
+import org.jayjay.autosignin.state.StateStore;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
@@ -47,7 +49,7 @@ public class MoDbCheckInTask extends CheckInTask {
     int loginMaxAttempts = 3;
     long loginRetryDelayMs = 3000L;
 
-    private Map<String, String> environment = System.getenv();
+    private Map<String, String> environment = Options.fromEnvironment().asMap();
     /** 当前请求使用的凭证。登录或复用成功后写入，签到请求从这里取。 */
     private String currentToken = "";
 
@@ -285,11 +287,11 @@ public class MoDbCheckInTask extends CheckInTask {
             return;
         }
         try {
-            Files.createDirectories(file.getParent());
             JSONObject json = JSONUtil.createObj()
                     .set("token", stripBearer(token))
                     .set("savedAt", System.currentTimeMillis());
-            Files.write(file, json.toString().getBytes(StandardCharsets.UTF_8));
+            // 走统一入口的原子写：凭证文件写到一半被 kill 会让下次复用拿到坏 JSON。
+            StateStore.of(file.getParent()).writeAtomic(file, json.toString());
             restrictPermissions(file);
         } catch (Exception e) {
             // 存不下来只影响下次复用，本次流程照常。

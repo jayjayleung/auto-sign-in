@@ -1,6 +1,7 @@
 package org.jayjay.autosignin.task;
 
 import cn.hutool.core.util.StrUtil;
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
 import cn.hutool.json.JSONArray;
@@ -526,20 +527,8 @@ final class ContentBank {
         if (file == null) {
             return;
         }
-        try {
-            Files.createDirectories(file.getParent());
-            // 先写临时文件再改名：cron 进程可能在写入途中被终止，
-            // 直接覆盖会留下损坏的 JSON，下次启动按空库处理就丢了全部去重记录。
-            Path temp = file.resolveSibling(file.getFileName() + ".tmp");
-            Files.write(temp, items.toString().getBytes(StandardCharsets.UTF_8));
-            try {
-                Files.move(temp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(temp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (Exception e) {
-            // 写不进去只影响下次复用，不影响本次。
-        }
+        // 走统一入口的原子写：直接覆盖会留下损坏的 JSON，
+        // 下次启动按空库处理就丢了全部去重记录。
+        StateStore.of(file.getParent()).writeAtomic(file, items.toString());
     }
 }

@@ -7,6 +7,8 @@ import cn.hutool.json.JSONUtil;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.MessageLine;
 import org.jayjay.autosignin.entity.NotificationSection;
+import org.jayjay.autosignin.config.Options;
+import org.jayjay.autosignin.state.StateStore;
 import org.jayjay.autosignin.util.MessageRenderer;
 
 import java.nio.charset.StandardCharsets;
@@ -57,7 +59,7 @@ public final class RunHistory {
      * 是否写入运行记录。留空表示开启，只有显式写成 false 才关闭。
      */
     public static boolean enabled() {
-        return !"false".equalsIgnoreCase(StrUtil.trimToEmpty(System.getenv(ENABLED_KEY)));
+        return Options.fromEnvironment().flag(ENABLED_KEY, true);
     }
 
     /**
@@ -72,7 +74,9 @@ public final class RunHistory {
             Path dir = stateDir.resolve(DIR_NAME);
             Files.createDirectories(dir);
             Path target = uniqueFile(dir, startedAt.atZone(SHANGHAI));
-            Files.write(target, toJson(sections, startedAt, finishedAt).toString().getBytes(StandardCharsets.UTF_8));
+            // 原子写：看板可能正在读这份记录，写到一半会解析失败被当成坏记录跳过。
+            StateStore.of(stateDir).writeAtomic(
+                    target, toJson(sections, startedAt, finishedAt).toString());
             prune(dir);
             return target;
         } catch (Exception e) {

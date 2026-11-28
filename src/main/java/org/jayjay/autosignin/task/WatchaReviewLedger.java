@@ -1,6 +1,7 @@
 package org.jayjay.autosignin.task;
 
 import cn.hutool.core.util.StrUtil;
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
@@ -86,19 +87,8 @@ final class WatchaReviewLedger {
                         .set("gone", entry.gone));
             }
             JSONObject json = JSONUtil.createObj().set("strikes", strikes).set("published", array);
-            File parent = file.getParentFile();
-            if (parent != null && !parent.isDirectory()) {
-                parent.mkdirs();
-            }
-            // 先写临时文件再改名：进程在写入途中被终止时，原台账保持完整。
-            Path target = file.toPath();
-            Path temp = target.resolveSibling(target.getFileName() + ".tmp");
-            Files.write(temp, json.toString().getBytes(StandardCharsets.UTF_8));
-            try {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
+            // 走统一入口的原子写：进程在写入途中被终止时，原台账保持完整。
+            StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString());
         } catch (Exception e) {
             System.out.println("[观猹] 台账写入失败：" + StrUtil.maxLength(e.getMessage(), 100));
         }

@@ -3,6 +3,7 @@ package org.jayjay.autosignin.task;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import org.jayjay.autosignin.state.StateStore;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -50,15 +51,12 @@ final class WatchaSession {
             return;
         }
         try {
-            File parent = file.getParentFile();
-            if (parent != null && !parent.isDirectory()) {
-                parent.mkdirs();
-            }
             JSONObject json = JSONUtil.createObj()
                     .set("access_token", accessToken)
                     .set("refresh_token", refreshToken)
                     .set("saved_at", System.currentTimeMillis());
-            Files.write(file.toPath(), json.toString().getBytes(StandardCharsets.UTF_8));
+            // 会话文件等于密码：写到一半被 kill 会让下次登录拿到坏 JSON 而误判为「无会话」。
+            StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString());
         } catch (Exception e) {
             System.out.println("[观猹] 会话写入失败：" + StrUtil.maxLength(e.getMessage(), 100));
         }

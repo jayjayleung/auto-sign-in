@@ -26,8 +26,10 @@ public class NotificationSenderTest {
                 .addLine(new MessageLine().appendBold("账号").append("（one@example.com）"))
                 .addLine("签到结果：今日已签到");
         NotificationSection section = new NotificationSection("云桥签到", Collections.singletonList(block));
-        NotificationSender sender = new NotificationSender();
-        sender.PUSH_PLUS_TOKEN = "test-token";
+        // 构造注入取代「设 public 字段」：字段已改为私有终态，测试不再依赖可变状态。
+        NotificationSender sender = new NotificationSender(
+                org.jayjay.autosignin.config.Options.of(
+                        java.util.Collections.singletonMap("PUSH_PLUS_TOKEN", "test-token")));
 
         JSONObject body = sender.createPushPlusBody(Collections.singletonList(section));
 
@@ -121,7 +123,12 @@ public class NotificationSenderTest {
 
     @Test
     public void failureLogMasksTokens() {
-        NotificationSender sender = new NotificationSender() {
+        // 匿名子类同时完成两件事：注入凭据（构造注入）与拦掉真实发送。
+        NotificationSender sender = new NotificationSender(
+                org.jayjay.autosignin.config.Options.of(new java.util.HashMap<String, String>() {{
+                    put("SERVER_CHAN_TOKEN", "SCT-secret-123");
+                    put("EMAIL_PASSWORD", "x");
+                }})) {
             @Override
             public void sendEmail(List<NotificationSection> sections, String title) {
             }
@@ -135,8 +142,6 @@ public class NotificationSenderTest {
                 throw new IllegalStateException("ConnectException: https://sctapi.ftqq.com/SCT-secret-123.send");
             }
         };
-        sender.SERVER_CHAN_TOKEN = "SCT-secret-123";
-        sender.EMAIL_PASSWORD = "x";
 
         PrintStream original = System.out;
         ByteArrayOutputStream captured = new ByteArrayOutputStream();

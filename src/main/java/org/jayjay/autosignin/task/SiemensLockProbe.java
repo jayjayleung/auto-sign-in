@@ -1,11 +1,13 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import org.jayjay.autosignin.state.StateStore;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -67,7 +69,7 @@ public final class SiemensLockProbe {
     }
 
     public static void main(String[] args) {
-        String username = System.getenv(SiemensCheckInTask.USERNAME_KEY);
+        String username = Options.fromEnvironment().text(SiemensCheckInTask.USERNAME_KEY, null);
         if (StrUtil.isBlank(username)) {
             System.out.println("[锁定探测] 未配置西门子账号，跳过");
             return;
@@ -235,12 +237,11 @@ public final class SiemensLockProbe {
     }
 
     private static void write(Path file, JSONObject json) {
-        try {
-            Files.createDirectories(file.getParent());
-            Files.write(file, json.toStringPretty().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            System.out.println("[锁定探测] 记录写不进去：" + e.getMessage());
+        if (file == null) {
+            return;
         }
+        // 走统一入口：临时文件 + 原子改名，写到一半被 kill 也不会留下半截 JSON。
+        StateStore.of(file.getParent()).writeAtomic(file, json.toStringPretty());
     }
 
     /**

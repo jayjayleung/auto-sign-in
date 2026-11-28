@@ -2,6 +2,7 @@ package org.jayjay.autosignin;
 
 import cn.hutool.core.util.StrUtil;
 import org.jayjay.autosignin.config.OptionSpec;
+import org.jayjay.autosignin.config.Options;
 import org.jayjay.autosignin.dashboard.DashboardServer;
 import org.jayjay.autosignin.dashboard.DashboardState;
 import org.jayjay.autosignin.site.SiteModule;
@@ -31,11 +32,11 @@ public final class DashboardApplication {
     }
 
     public static void main(String[] args) throws IOException {
-        String user = System.getenv(DashboardServer.USER_KEY);
-        String password = System.getenv(DashboardServer.PASSWORD_KEY);
-        int port = integer(System.getenv(DashboardServer.PORT_KEY), 8090);
-        String bind = StrUtil.blankToDefault(
-                StrUtil.trimToEmpty(System.getenv(DashboardServer.BIND_KEY)), "0.0.0.0");
+        Options options = Options.fromEnvironment();
+        String user = options.text(DashboardServer.USER_KEY, null);
+        String password = options.text(DashboardServer.PASSWORD_KEY, null);
+        int port = options.integer(DashboardServer.PORT_KEY, 8090);
+        String bind = options.text(DashboardServer.BIND_KEY, "0.0.0.0");
 
         if (StrUtil.isBlank(user) || StrUtil.isBlank(password)) {
             // 没配口令时不能裸奔，也不能直接退出——容器配了 restart 策略会变成无限重启，
@@ -46,16 +47,13 @@ public final class DashboardApplication {
             return;
         }
 
-        Path stateRoot = Paths.get(StrUtil.blankToDefault(
-                System.getenv("DASHBOARD_STATE_DIR"), "/app/dashboard-state"));
-        Path configDir = Paths.get(StrUtil.blankToDefault(
-                System.getenv("DASHBOARD_CONFIG_DIR"), "/app/dashboard-config"));
-        List<String> instances = new ArrayList<String>();
-        for (String name : StrUtil.blankToDefault(System.getenv("DASHBOARD_INSTANCES"),
-                "auto-sign-in,auto-sign-in-fanfan,auto-sign-in-no1").split(",")) {
-            if (StrUtil.isNotBlank(name)) {
-                instances.add(name.trim());
-            }
+        Path stateRoot = Paths.get(options.text("DASHBOARD_STATE_DIR", "/app/dashboard-state"));
+        Path configDir = Paths.get(options.text("DASHBOARD_CONFIG_DIR", "/app/dashboard-config"));
+        // 实例清单可以显式配，也可以不配——不配时用默认三个，保持与原行为一致。
+        List<String> instances = options.list("DASHBOARD_INSTANCES");
+        if (instances.isEmpty()) {
+            instances.addAll(java.util.Arrays.asList(
+                    "auto-sign-in", "auto-sign-in-fanfan", "auto-sign-in-no1"));
         }
         // 配置项元数据由站点自己声明，看板只负责展示；装配在这里完成，看板包不接触站点类。
         List<OptionSpec> specs = new ArrayList<OptionSpec>();
@@ -66,11 +64,4 @@ public final class DashboardApplication {
                 .start(bind, port);
     }
 
-    private static int integer(String text, int fallback) {
-        try {
-            return StrUtil.isBlank(text) ? fallback : Integer.parseInt(text.trim());
-        } catch (NumberFormatException e) {
-            return fallback;
-        }
-    }
 }

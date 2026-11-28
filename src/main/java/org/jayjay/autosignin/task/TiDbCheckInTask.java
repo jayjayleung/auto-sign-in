@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
@@ -31,7 +32,7 @@ public class TiDbCheckInTask extends CheckInTask {
     String redirectTo = "https://pingkai.cn/tidbcommunity/member";
     /** 服务端在会话失效时返回的 detail，用于把失败转成可直接处理的提示。 */
     static final String AUTH_FAILED_DETAIL = "Authentication credentials were not provided.";
-    private Map<String, String> environment = System.getenv();
+    private Map<String, String> environment = Options.fromEnvironment().asMap();
     /** 本次是否走 Cookie 模式，决定会话失效时给出哪种处理建议。 */
     private boolean cookieMode;
 

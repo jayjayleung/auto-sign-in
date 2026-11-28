@@ -1,6 +1,8 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
 import cn.hutool.json.JSONArray;
@@ -242,7 +244,7 @@ public class SiemensCheckInTask extends CheckInTask {
     private final boolean sessionReuseEnabled;
 
     public SiemensCheckInTask() {
-        this(System.getenv(), DEFAULT_SUPPORT_BASE_URL, true);
+        this(Options.fromEnvironment().asMap(), DEFAULT_SUPPORT_BASE_URL, true);
     }
 
     SiemensCheckInTask(Map<String, String> environment, String supportBaseUrl) {
@@ -931,13 +933,9 @@ public class SiemensCheckInTask extends CheckInTask {
         if (StrUtil.isBlank(username)) {
             return;
         }
-        try {
-            Path file = runMarkerPath(username.trim());
-            Files.createDirectories(file.getParent());
-            Files.write(file, LocalDate.now(SHANGHAI).toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            // 写不进去就当没记录，下次继续执行。
-        }
+        Path file = runMarkerPath(username.trim());
+        // 标记文件很小，但也不该裸写：半截文件会让「今天跑过没有」判错。
+        StateStore.of(stateDir()).writeAtomic(file, LocalDate.now(SHANGHAI).toString());
     }
 
     private Path runMarkerPath(String username) {
@@ -1666,13 +1664,8 @@ public class SiemensCheckInTask extends CheckInTask {
     }
 
     private void rememberContent(String kind, String content) {
-        try {
-            Path dir = stateDir();
-            Files.createDirectories(dir);
-            Files.write(dir.resolve("siemens-" + kind + ".txt"), content.getBytes(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            // 写不进去不影响本次执行。
-        }
+        StateStore.of(stateDir()).writeAtomic(
+                stateDir().resolve("siemens-" + kind + ".txt"), content);
     }
 
     /** 取上次运行留下的内容，作为今天的对照。 */
@@ -1983,14 +1976,8 @@ public class SiemensCheckInTask extends CheckInTask {
         if (file == null) {
             return;
         }
-        try {
-            Files.createDirectories(file.getParent());
-            Files.write(file, (noticeId.trim() + "\n").getBytes(StandardCharsets.UTF_8),
-                    java.nio.file.StandardOpenOption.CREATE,
-                    java.nio.file.StandardOpenOption.APPEND);
-        } catch (Exception e) {
-            // 写不进去只会导致下次重复报一次。
-        }
+        // 一行一条的台账，追加即可，不需要整体重写。
+        StateStore.of(stateDir()).appendLine(file, noticeId);
     }
 
     /**
@@ -2025,14 +2012,8 @@ public class SiemensCheckInTask extends CheckInTask {
         if (file == null) {
             return;
         }
-        try {
-            Files.createDirectories(file.getParent());
-            Files.write(file, (noticeId.trim() + "\n").getBytes(StandardCharsets.UTF_8),
-                    java.nio.file.StandardOpenOption.CREATE,
-                    java.nio.file.StandardOpenOption.APPEND);
-        } catch (Exception e) {
-            // 写不进去只会导致下次再查一遍同一条通知。
-        }
+        // 一行一条的台账，追加即可。
+        StateStore.of(stateDir()).appendLine(file, noticeId);
     }
 
     private Path coinNoticePath() {
@@ -2066,12 +2047,7 @@ public class SiemensCheckInTask extends CheckInTask {
         if (file == null) {
             return;
         }
-        try {
-            Files.createDirectories(file.getParent());
-            Files.write(file, LocalDate.now(SHANGHAI).toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            // 写不进去只会导致下次多提交一次答案，站点不拦。
-        }
+        StateStore.of(stateDir()).writeAtomic(file, LocalDate.now(SHANGHAI).toString());
     }
 
     private Path challengeMarkerPath() {
@@ -2378,7 +2354,7 @@ public class SiemensCheckInTask extends CheckInTask {
                         .append(cookie.secure ? '1' : '0')
                         .append('\n');
             }
-            Files.write(file, text.toString().getBytes(StandardCharsets.UTF_8));
+            StateStore.of(stateDir()).writeAtomic(file, text.toString());
             restrictPermissions(file);
         }
 

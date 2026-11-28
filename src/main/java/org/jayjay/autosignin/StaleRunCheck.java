@@ -1,5 +1,6 @@
 package org.jayjay.autosignin;
 
+import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.NotificationSection;
@@ -39,7 +40,7 @@ public final class StaleRunCheck {
             System.out.println("[运行检查] 运行记录已关闭，无法判断，跳过");
             return;
         }
-        NotificationSection alert = check(CheckInTask.stateDir(), Instant.now(), hours(System.getenv(HOURS_KEY)));
+        NotificationSection alert = check(CheckInTask.stateDir(), Instant.now(), hours(Options.fromEnvironment().text(HOURS_KEY, null)));
         if (alert != null) {
             new NotificationSender().send(Collections.singletonList(alert), TITLE);
         }

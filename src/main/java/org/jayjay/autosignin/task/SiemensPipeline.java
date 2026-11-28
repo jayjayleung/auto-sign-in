@@ -1,6 +1,7 @@
 package org.jayjay.autosignin.task;
 
 import cn.hutool.core.util.StrUtil;
+import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
@@ -1017,19 +1018,8 @@ final class SiemensPipeline {
         if (file == null || store == null) {
             return;
         }
-        try {
-            Files.createDirectories(file.getParent());
-            // 三个容器共写同一个文件，先写临时文件再改名，避免读到写了一半的 JSON。
-            Path temp = file.resolveSibling(file.getFileName() + "." + ProcessHandle.current().pid() + ".tmp");
-            Files.write(temp, store.toString().getBytes(StandardCharsets.UTF_8));
-            try {
-                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (Exception e) {
-            System.out.println("[西门子] 轮次文件写入失败：" + e.getMessage());
-        }
+        // 三个容器共写同一个文件，必须原子改名，避免读到写了一半的 JSON。
+        StateStore.of(file.getParent()).writeAtomic(file, store.toString());
     }
 
     private static JSONObject findRound(JSONArray rounds, String qid) {

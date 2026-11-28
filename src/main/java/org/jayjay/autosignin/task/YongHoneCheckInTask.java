@@ -13,6 +13,7 @@ import com.ruiyun.jvppeteer.common.Product;
 import com.ruiyun.jvppeteer.common.PuppeteerLifeCycle;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import org.jayjay.autosignin.config.Options;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.MessageLine;
 import org.jayjay.autosignin.entity.NotificationSection;
@@ -65,6 +66,22 @@ public class YongHoneCheckInTask extends CheckInTask {
         return new NotificationSection("永洪签到", messageBlocks);
     }
 
+    /**
+     * 配置来源。默认读进程环境变量；测试与多实例场景用构造函数注入。
+     * <p>
+     * 以前是在 {@code run()} 里直接 {@code System.getenv}，导致这个站点
+     * 无法用统一的方式注入配置，也没法在测试里覆盖。
+     */
+    private final Options options;
+
+    public YongHoneCheckInTask() {
+        this(Options.fromEnvironment());
+    }
+
+    public YongHoneCheckInTask(Options options) {
+        this.options = options == null ? Options.empty() : options;
+    }
+
     @Override
     public CheckInTask run() {
         // 每日登录奖励只在当天首次登录时返回，重试时不会再出现，所以放在重试循环外保留
@@ -76,8 +93,8 @@ public class YongHoneCheckInTask extends CheckInTask {
                 clearMessages();
             }
             System.out.println("[永洪] 签到任务开始");
-            String yhUsername = System.getenv("YH_USERNAME");
-            String yhPassword = System.getenv("YH_PASSWORD");
+            String yhUsername = options.text("YH_USERNAME", null);
+            String yhPassword = options.text("YH_PASSWORD", null);
             if (StrUtil.isBlank(yhUsername) || StrUtil.isBlank(yhPassword)) {
                 System.out.println("[永洪] 用户名或密码未配置，跳过签到");
                 enabled = false;

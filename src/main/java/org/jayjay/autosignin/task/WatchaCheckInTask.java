@@ -1,5 +1,6 @@
 package org.jayjay.autosignin.task;
 
+import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
@@ -8,6 +9,7 @@ import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.NotificationSection;
+import org.jayjay.autosignin.state.StateStore;
 
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
@@ -31,6 +33,8 @@ public class WatchaCheckInTask extends CheckInTask {
     private static final String DEFAULT_BASE_URL = "https://watcha.cn";
     private static final String USERNAME_KEY = "WATCHA_USERNAME";
     private static final String PASSWORD_KEY = "WATCHA_PASSWORD";
+    /** 状态目录覆盖键。默认跟 StateStore 走，单元测试靠它指向临时目录。 */
+    static final String STATE_DIR_KEY = "WATCHA_STATE_DIR";
     private static final String POST_KEY = "WATCHA_PUBLISH_POST";
     private static final String LEGACY_PUBLISH_KEY = "WATCHA_PUBLISH";
     /**
@@ -109,7 +113,7 @@ public class WatchaCheckInTask extends CheckInTask {
     private final String questsUrl;
 
     public WatchaCheckInTask() {
-        this(System.getenv(), DEFAULT_BASE_URL, WatchaPause.human());
+        this(Options.fromEnvironment().asMap(), DEFAULT_BASE_URL, WatchaPause.human());
     }
 
     WatchaCheckInTask(Map<String, String> environment, String baseUrl) {
@@ -119,8 +123,13 @@ public class WatchaCheckInTask extends CheckInTask {
     WatchaCheckInTask(Map<String, String> environment, String baseUrl, WatchaPause pause) {
         this.environment = environment;
         this.pause = pause == null ? WatchaPause.NONE : pause;
-        String dir = environment == null ? null : environment.get("WATCHA_STATE_DIR");
-        this.stateDir = new File(StrUtil.blankToDefault(dir, "state"));
+        // 状态目录默认跟 StateStore 走（容器里 /app/state，本地退临时目录）。
+        // 以前写的是 new File("state")，依赖进程工作目录：容器里碰巧对，
+        // 本地从别的目录启动就会把会话写到意想不到的地方，和别的站点也不一致。
+        String dir = environment == null ? null : environment.get(STATE_DIR_KEY);
+        this.stateDir = StrUtil.isBlank(dir)
+                ? StateStore.defaults().root().toFile()
+                : new File(dir.trim());
         this.sessionFile = new File(stateDir, "watcha-session.json");
         this.ledger = WatchaReviewLedger.load(new File(stateDir, LEDGER_FILE));
         this.copywriter = new WatchaAiCopywriter(environment);
