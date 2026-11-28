@@ -29,7 +29,7 @@ export function problemPills(problems) {
     return items.length === 0 ? pill('正常', 'ok') : items.join(' ');
 }
 
-/** 一张站点卡片：标题 + 字段 + 可选表格。 */
+/** 一张站点卡片：标题 + 字段 + 可选表格。aside 用于挂快照时间之类的提示。 */
 export function statusCard(item) {
     const fields = (item.fields || []).map((field) => [
         esc(field.label),
@@ -45,10 +45,19 @@ export function statusCard(item) {
             (data.rows || []).map((row) => row.map((cell) => esc(cell)))
         )}</div>`
         : '';
-    return card(item.title, body + tableHtml);
+    return card(item.title, body + tableHtml, { aside: item.aside });
 }
 
 /** 一个站点的全部卡片；读不出来时明确说原因，不显示成「正常」。 */
+/**
+ * 一个站点的全部卡片。
+ * <p>
+ * 快照时间要显式标出来：站点是「上次运行那一刻」的状态，
+ * 配置改了但没跑过时，快照仍会显示旧结论。不标时间的话，
+ * 用户看到「今日未执行」会以为今天真没跑，而实际只是快照停在几小时前。
+ * <p>
+ * 时间只挂在第一张卡片上：每张都标一遍反而变成噪音。
+ */
 export function siteCards(site) {
     if (!site.available) {
         return card(site.title || site.site,
@@ -56,8 +65,35 @@ export function siteCards(site) {
              <div class="sub">下一次运行后会重新生成。若持续出现，检查该站点的运行日志。</div>`,
             { aside: pill('不可读', 'warn') });
     }
-    const cards = (site.cards || []).map(statusCard).join('');
-    return cards || card(site.title || site.site, '<div class="empty">这个站点还没有上报任何状态</div>');
+    const list = site.cards || [];
+    if (list.length === 0) {
+        return card(site.title || site.site,
+            '<div class="empty">这个站点还没有上报任何状态</div>',
+            { aside: snapshotAside(site) });
+    }
+    const aside = snapshotAside(site);
+    return list.map((item, index) => statusCard(index === 0 ? { ...item, aside } : item)).join('');
+}
+
+/** 快照时间提示；超过 12 小时标成「可能已过期」。 */
+function snapshotAside(site) {
+    if (!site.updatedAt) {
+        return '';
+    }
+    const at = String(site.updatedAt);
+    const text = `快照 ${esc(at)}`;
+    return isStale(at)
+        ? pill(text + '（可能已过期）', 'warn')
+        : `<span class="sub">${text}</span>`;
+}
+
+/** 快照是否太旧。解析失败时按「不过期」处理，避免误报。 */
+function isStale(text) {
+    const parsed = Date.parse(String(text).replace(' ', 'T') + '+08:00');
+    if (Number.isNaN(parsed)) {
+        return false;
+    }
+    return Date.now() - parsed > 12 * 60 * 60 * 1000;
 }
 
 /** 一个站点的摘要行，供概览与列表页使用。 */

@@ -100,6 +100,22 @@ public class DashboardAssetsTest {
         }
     }
 
+    /**
+     * 站点卡片必须标出快照时间。
+     * <p>
+     * 快照是「上次运行那一刻」的状态：配置改了但还没跑过时，页面仍会显示旧结论
+     * （典型场景是把站点关掉后，快照还写着「今日未执行」）。
+     * 不标时间的话用户会以为今天真没跑。
+     */
+    @Test
+    public void 站点卡片标出快照时间并标出过期() throws Exception {
+        String source = new String(read("/dashboard/assets/views.js"), StandardCharsets.UTF_8);
+
+        assertTrue("站点卡片要渲染 updatedAt", source.contains("site.updatedAt"));
+        assertTrue("过旧时要提示可能已过期", source.contains("可能已过期"));
+        assertTrue("要按时间判断是否过期", source.contains("isStale"));
+    }
+
     /** 抽取所有 {@code from './x.js'} 形式的相对引用。 */
     private static List<String> importsOf(String source) {
         List<String> targets = new ArrayList<String>();
