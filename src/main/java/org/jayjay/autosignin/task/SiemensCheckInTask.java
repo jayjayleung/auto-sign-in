@@ -426,19 +426,12 @@ public class SiemensCheckInTask extends CheckInTask {
         System.out.println("[西门子] 查询签到状态");
         JSONObject detail = readSignDetail();
         if (!isTrustedSignDetail(detail)) {
-            // 保存的会话可能刚好过期：清掉再走一次密码登录。
-            if (clearSession(username)) {
-                System.out.println("[西门子] 保存的会话已失效，改用密码登录");
-                String failure = loginWithPassword(username, password);
-                if (failure != null) {
-                    return failure;
-                }
-                saveSession(username);
-                detail = readSignDetail();
-                if (!isTrustedSignDetail(detail)) {
-                    return "登录后没有进入支持中心";
-                }
-            } else {
+            String failure = reloginAndReload(username, password);
+            if (failure != null) {
+                return failure;
+            }
+            detail = readSignDetail();
+            if (!isTrustedSignDetail(detail)) {
                 return "登录后没有进入支持中心";
             }
         }
@@ -469,17 +462,7 @@ public class SiemensCheckInTask extends CheckInTask {
         if (dailyTasksEnabled()) {
             completeDailyTasks();
         }
-
-        // 论坛发帖、回答被采纳这类奖励只发一条站内消息，要手动点「领取」才入账，
-        // 60 天内不领会作废。这里统一扫一遍消息中心补齐，顺带也能领到本次任务刚发的奖励。
-        claimCoinRewards();
-
-        // 签到弹层底部还有「7 天挑战赛」每日答题，站点的题库接口直接带正确答案，
-        // 中断一天就重新计轮次，所以每天跟一次。它属于每日任务的一部分，
-        // SIEMENS_DAILY_TASKS=false 时只签到不动它；失败也不影响签到结果。
-        if (dailyTasksEnabled()) {
-            answerDailyChallenge();
-        }
+        runPostSignExtras();
 
         // 任务都做完后再读一次余额，用差额体现今天实际增加了多少西币。
         // 签到和西币合成一句放在最后输出，因为余额要等任务跑完才准确。
@@ -489,6 +472,45 @@ public class SiemensCheckInTask extends CheckInTask {
         Integer gained = coinBefore != null && coinAfter != null && coinAfter >= coinBefore
                 ? coinAfter - coinBefore : null;
         addMessageFirst(signSummary(result, detail.getStr("SignCount"), coinValue, gained));
+        return null;
+    }
+
+    /**
+     * 签到之后的附带动作：领奖与 7 天挑战赛。
+     * <p>
+     * 两者都属于「顺带做、失败不影响签到结果」：
+     * <ul>
+     *   <li>论坛发帖、回答被采纳这类奖励只发一条站内消息，要手动点「领取」才入账，
+     *       60 天内不领会作废，所以每天扫一遍消息中心补齐；</li>
+     *   <li>签到弹层底部的「7 天挑战赛」题库接口直接带正确答案，中断一天就重新计轮次。</li>
+     * </ul>
+     * 挑战赛归在每日任务里，{@code SIEMENS_DAILY_TASKS=false} 时不做。
+     */
+    private void runPostSignExtras() {
+        claimCoinRewards();
+        if (dailyTasksEnabled()) {
+            answerDailyChallenge();
+        }
+    }
+
+    /**
+     * 会话被判为不可信时重新登录一次。
+     * <p>
+     * 保存的 cookie 可能刚好过期，表现为「页面能开但读不到签到详情」。
+     * 这种情况下清掉旧会话再走一次密码登录，比直接报失败更接近真实原因。
+     *
+     * @return 失败原因；成功返回 null
+     */
+    private String reloginAndReload(String username, String password) {
+        if (!clearSession(username)) {
+            return "登录后没有进入支持中心";
+        }
+        System.out.println("[西门子] 保存的会话已失效，改用密码登录");
+        String failure = loginWithPassword(username, password);
+        if (failure != null) {
+            return failure;
+        }
+        saveSession(username);
         return null;
     }
 
@@ -626,30 +648,9 @@ public class SiemensCheckInTask extends CheckInTask {
             return;
         }
         System.out.println("[西门子] 待完成每日任务：" + pending);
-        // 三个账号互相当托的闭环：先登记并采纳兄弟账号的回答，再做本站的问答类任务。
-        String myUid = currentUserId;
-        try {
-            pipeline().beforeDailyTasks(myUid);
-        } catch (Exception e) {
-            System.out.println("[西门子] 轮次协同准备失败，按单账号流程继续：" + e.getMessage());
-        }
+        prepareForDailyTasks();
         SiemensForumActions forum = new SiemensForumActions(this);
-        // 故事帖要等审核，结果在下一次运行时才知道，先看上次提交的过了没有。
-        // 天天报「N 篇未过审」只会变成噪音（程序自己已经标记作废并会跳过），
-        // 只有连续多天全被拒、该考虑关掉故事帖时才提醒一次。
-        try {
-            List<String[]> reviews = forum.readStoryReviews();
-            if (!reviews.isEmpty()) {
-                forum.markRejectedStories(reviews);
-                String alert = SiemensForumActions.rejectStreakAlert(
-                        forum.recordReviewOutcome(SiemensForumActions.allRejected(reviews)));
-                if (StrUtil.isNotBlank(alert)) {
-                    addMessage(alert);
-                }
-            }
-        } catch (Exception e) {
-            System.out.println("[西门子] 读取故事审核结果失败：" + e.getMessage());
-        }
+        readStoryReviews(forum);
         SiemensAnswerActions answer = new SiemensAnswerActions(this);
         String questionId = null;
         String aborted = null;
@@ -671,21 +672,10 @@ public class SiemensCheckInTask extends CheckInTask {
                     aborted = "连续失败 " + consecutiveFailures + " 次，已中止";
                     break;
                 }
-            } else if (lastTaskSkipped) {
-                // 额度受限不是失败，但也不能算已完成：重置熔断计数并单独记录。
-                consecutiveFailures = 0;
-                if (!(TASK_PUBLISH_STORY.equals(code) && storySkipped)) {
-                    // 按配置关闭的故事帖不算额度受限，否则通知会误报「明天会重试」。
-                    quotaLimited.add(code);
-                }
-            } else if (lastTaskNoTarget) {
-                // 没有合适的目标不是失败，绝不能计入连续失败，
-                // 否则一项挑不到目标就会把后面本来能做的任务全部熔断掉。
-                consecutiveFailures = 0;
-                noTargetTasks.add(code);
             } else {
+                // 没失败就清零熔断计数，再按「跳过 / 无目标 / 完成」归类。
                 consecutiveFailures = 0;
-                handled.add(code);
+                classifyTaskResult(code);
             }
         }
         // 中止时不写「今天已执行」标记，留出后续重试的机会；已完成的项站点会标记，重跑不会重复发。
@@ -697,6 +687,67 @@ public class SiemensCheckInTask extends CheckInTask {
         // 即使这一轮补库没补完也没关系，库存是跨天累积的，下次运行时还会继续补。
         refillContentBanks(pending);
         reportRemaining(aborted);
+    }
+
+    /**
+     * 把「没失败」的任务归成三类，各自语义不同、通知里说法也不同：
+     * <ul>
+     *   <li>额度受限：站点今天不让做，明天会重试；</li>
+     *   <li>没有合适目标：今天确实没得做，不重试也不计失败；</li>
+     *   <li>完成：正常做完了。</li>
+     * </ul>
+     * 三者都不能计入连续失败，否则一项跳过就会把后面本来能做的任务全部熔断。
+     */
+    private void classifyTaskResult(String code) {
+        if (lastTaskSkipped) {
+            // 按配置关闭的故事帖不算额度受限，否则通知会误报「明天会重试」。
+            if (!(TASK_PUBLISH_STORY.equals(code) && storySkipped)) {
+                quotaLimited.add(code);
+            }
+            return;
+        }
+        if (lastTaskNoTarget) {
+            noTargetTasks.add(code);
+            return;
+        }
+        handled.add(code);
+    }
+
+    /**
+     * 每日任务开始前的协同准备：登记本账号、采纳兄弟账号的回答。
+     * <p>
+     * 三个账号互相当托才能形成闭环：站点只允许提问者采纳最佳答案，单账号自己转不起来。
+     * 失败时按单账号流程继续——协同是「更好」，不该挡住当天的签到。
+     */
+    private void prepareForDailyTasks() {
+        try {
+            pipeline().beforeDailyTasks(currentUserId);
+        } catch (Exception e) {
+            System.out.println("[西门子] 轮次协同准备失败，按单账号流程继续：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 读取上次提交的故事帖审核结果。
+     * <p>
+     * 故事帖要等站点人工审核，结果在下一次运行时才知道。天天报「N 篇未过审」只会变成噪音
+     * （程序自己已经标记作废并会跳过），所以只在连续多天全被拒、该考虑关掉故事帖时提醒一次。
+     */
+    private void readStoryReviews(SiemensForumActions forum) {
+        try {
+            List<String[]> reviews = forum.readStoryReviews();
+            if (reviews.isEmpty()) {
+                return;
+            }
+            forum.markRejectedStories(reviews);
+            String alert = SiemensForumActions.rejectStreakAlert(
+                    forum.recordReviewOutcome(SiemensForumActions.allRejected(reviews)));
+            if (StrUtil.isNotBlank(alert)) {
+                addMessage(alert);
+            }
+        } catch (Exception e) {
+            System.out.println("[西门子] 读取故事审核结果失败：" + e.getMessage());
+        }
     }
 
     /**
