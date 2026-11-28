@@ -204,7 +204,7 @@ public class SiemensCheckInTask extends CheckInTask {
     private final String supportBaseUrl;
     private final String entryUrl;
     private final String signUrl;
-    private final CookieJar cookies = new CookieJar();
+    private final SiemensCookieJar cookies = new SiemensCookieJar();
     private final Map<String, Long> lastSubmitAt = new HashMap<>();
     private final boolean dailyTasksByDefault;
 
@@ -662,35 +662,7 @@ public class SiemensCheckInTask extends CheckInTask {
             lastTaskSkipped = false;
             lastTaskNoTarget = false;
             try {
-                // 按任务代码分发，中文名和排序随时会被站点调整。
-                if (TASK_COLLECT_QUESTION.equals(code)) {
-                    questionId = answer.collectQuestion(questionId);
-                } else if (TASK_COLLECT_POST.equals(code)) {
-                    forum.collectPost();
-                } else if (TASK_ANSWER.equals(code)) {
-                    answer.answerQuestion();
-                } else if (TASK_COMMENT_BEST_ANSWER.equals(code)) {
-                    answer.commentBestAnswer();
-                } else if (TASK_REPLY_POST.equals(code)) {
-                    forum.replyPost();
-                } else if (TASK_COMMENT_POST.equals(code)) {
-                    forum.commentPost();
-                } else if (TASK_PUBLISH_POST.equals(code)) {
-                    forum.publishPost();
-                } else if (TASK_PUBLISH_STORY.equals(code)) {
-                    if (storyPostEnabled()) {
-                        forum.publishStory();
-                    } else {
-                        // 主动关掉的项不算失败，也不该出现在未完成里，单独记一笔即可。
-                        System.out.println("[西门子] 故事帖开关已关闭，跳过");
-                        lastTaskSkipped = true;
-                        storySkipped = true;
-                    }
-                } else if (TASK_ASK.equals(code)) {
-                    answer.askQuestion();
-                } else {
-                    System.out.println("[西门子] 新增的未支持任务：" + code + "，跳过");
-                }
+                questionId = dispatchTask(code, forum, answer, questionId);
             } catch (Exception e) {
                 e.printStackTrace();
                 System.out.println("[西门子] 任务失败：" + code);
@@ -729,6 +701,51 @@ public class SiemensCheckInTask extends CheckInTask {
         // 即使这一轮补库没补完也没关系，库存是跨天累积的，下次运行时还会继续补。
         refillContentBanks(pending);
         reportRemaining(aborted);
+    }
+
+    /**
+     * 按任务代码分派到具体动作，返回新的「收藏问题 ID」。
+     * <p>
+     * 抽成独立方法而不是留在循环里：主循环现在只负责「失败计数、熔断、归类」，
+     * 分派表改动时不必在 100 多行的循环体里找位置。
+     * <p>
+     * 用任务代码而不是中文名分发，是因为站点随时会调整中文名与排序。
+     *
+     * @param questionId 之前收藏的问题 ID；收藏问题任务会产出新的，其余任务原样透传
+     * @return 之后的收藏问题 ID
+     */
+    private String dispatchTask(String code, SiemensForumActions forum,
+                                SiemensAnswerActions answer, String questionId) {
+        if (TASK_COLLECT_QUESTION.equals(code)) {
+            return answer.collectQuestion(questionId);
+        }
+        if (TASK_COLLECT_POST.equals(code)) {
+            forum.collectPost();
+        } else if (TASK_ANSWER.equals(code)) {
+            answer.answerQuestion();
+        } else if (TASK_COMMENT_BEST_ANSWER.equals(code)) {
+            answer.commentBestAnswer();
+        } else if (TASK_REPLY_POST.equals(code)) {
+            forum.replyPost();
+        } else if (TASK_COMMENT_POST.equals(code)) {
+            forum.commentPost();
+        } else if (TASK_PUBLISH_POST.equals(code)) {
+            forum.publishPost();
+        } else if (TASK_PUBLISH_STORY.equals(code)) {
+            if (storyPostEnabled()) {
+                forum.publishStory();
+            } else {
+                // 主动关掉的项不算失败，也不该出现在未完成里，单独记一笔即可。
+                System.out.println("[西门子] 故事帖开关已关闭，跳过");
+                lastTaskSkipped = true;
+                storySkipped = true;
+            }
+        } else if (TASK_ASK.equals(code)) {
+            answer.askQuestion();
+        } else {
+            System.out.println("[西门子] 新增的未支持任务：" + code + "，跳过");
+        }
+        return questionId;
     }
 
     /**
@@ -2185,204 +2202,5 @@ public class SiemensCheckInTask extends CheckInTask {
         static Profile empty() {
             return new Profile("", null, null);
         }
-    }
-
-    static final class CookieJar {
-        private final List<StoredCookie> cookies = new ArrayList<>();
-
-        void store(String requestUrl, HttpResponse response) {
-            if (response == null || response.headers() == null) {
-                return;
-            }
-            for (Map.Entry<String, List<String>> entry : response.headers().entrySet()) {
-                if (entry.getKey() != null && "set-cookie".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
-                    for (String header : entry.getValue()) {
-                        store(requestUrl, header);
-                    }
-                }
-            }
-        }
-
-        void store(String requestUrl, String setCookie) {
-            if (StrUtil.isBlank(setCookie)) {
-                return;
-            }
-            List<HttpCookie> parsed;
-            try {
-                parsed = HttpCookie.parse(setCookie);
-            } catch (IllegalArgumentException e) {
-                return;
-            }
-            String host = hostOf(requestUrl);
-            for (HttpCookie cookie : parsed) {
-                if (StrUtil.isBlank(cookie.getName())) {
-                    continue;
-                }
-                if (cookie.getMaxAge() == 0) {
-                    remove(cookie.getName(), host);
-                    continue;
-                }
-                StoredCookie stored = new StoredCookie();
-                stored.name = cookie.getName();
-                stored.value = cookie.getValue() == null ? "" : cookie.getValue();
-                if (StrUtil.isBlank(cookie.getDomain())) {
-                    stored.domain = host;
-                    stored.hostOnly = true;
-                } else {
-                    stored.domain = stripDot(cookie.getDomain().toLowerCase());
-                    stored.hostOnly = false;
-                }
-                stored.path = StrUtil.blankToDefault(cookie.getPath(), "/");
-                stored.secure = cookie.getSecure();
-                replace(stored);
-            }
-        }
-
-        String headerFor(String url) {
-            StringBuilder header = new StringBuilder();
-            for (StoredCookie cookie : cookies) {
-                if (!matches(cookie, url)) {
-                    continue;
-                }
-                if (header.length() > 0) {
-                    header.append("; ");
-                }
-                header.append(cookie.name).append('=').append(cookie.value);
-            }
-            return header.toString();
-        }
-
-        private void replace(StoredCookie stored) {
-            Iterator<StoredCookie> iterator = cookies.iterator();
-            while (iterator.hasNext()) {
-                StoredCookie current = iterator.next();
-                if (current.name.equals(stored.name) && current.domain.equals(stored.domain)
-                        && current.path.equals(stored.path)) {
-                    iterator.remove();
-                }
-            }
-            cookies.add(stored);
-        }
-
-        private void remove(String name, String host) {
-            cookies.removeIf(cookie -> cookie.name.equals(name)
-                    && (cookie.domain.equals(host) || host.endsWith("." + cookie.domain)));
-        }
-
-        private static boolean matches(StoredCookie cookie, String url) {
-            URI uri;
-            try {
-                uri = URI.create(url);
-            } catch (IllegalArgumentException e) {
-                return false;
-            }
-            String host = uri.getHost();
-            if (host == null) {
-                return false;
-            }
-            host = host.toLowerCase();
-            if (cookie.secure && !"https".equalsIgnoreCase(uri.getScheme())) {
-                return false;
-            }
-            if (cookie.hostOnly) {
-                if (!host.equals(cookie.domain)) {
-                    return false;
-                }
-            } else if (!host.equals(cookie.domain) && !host.endsWith("." + cookie.domain)) {
-                return false;
-            }
-            String path = StrUtil.blankToDefault(uri.getPath(), "/");
-            String cookiePath = cookie.path;
-            if (cookiePath.endsWith("/")) {
-                return path.startsWith(cookiePath);
-            }
-            return path.equals(cookiePath) || path.startsWith(cookiePath + "/");
-        }
-
-        private static String hostOf(String url) {
-            String host = URI.create(url).getHost();
-            return host == null ? "" : host.toLowerCase();
-        }
-
-        private static String stripDot(String domain) {
-            return domain.startsWith(".") ? domain.substring(1) : domain;
-        }
-
-        /** 把当前 cookie 写到文件，下次运行不必再密码登录。 */
-        void save(Path file) throws java.io.IOException {
-            StringBuilder text = new StringBuilder();
-            for (StoredCookie cookie : cookies) {
-                text.append(cookie.name).append('\t')
-                        .append(cookie.value).append('\t')
-                        .append(cookie.domain).append('\t')
-                        .append(cookie.path).append('\t')
-                        .append(cookie.hostOnly ? '1' : '0').append('\t')
-                        .append(cookie.secure ? '1' : '0')
-                        .append('\n');
-            }
-            StateStore.of(stateDir()).writeAtomic(file, text.toString());
-            restrictPermissions(file);
-        }
-
-        /** 文件里是明文会话凭证，尽量只让当前用户可读。 */
-        private static void restrictPermissions(Path file) {
-            try {
-                Set<java.nio.file.attribute.PosixFilePermission> ownerOnly =
-                        java.util.EnumSet.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
-                                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
-                Files.setPosixFilePermissions(file, ownerOnly);
-            } catch (Exception e) {
-                // 非 POSIX 文件系统（比如 Windows 本地调试）不支持就算了，不影响功能。
-            }
-        }
-
-        /** 从文件读回 cookie；文件不存在或格式不对时返回 false。 */
-        boolean load(Path file) {
-            List<String> lines;
-            try {
-                lines = Files.readAllLines(file, StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                return false;
-            }
-            List<StoredCookie> restored = new ArrayList<>();
-            for (String line : lines) {
-                if (StrUtil.isBlank(line)) {
-                    continue;
-                }
-                String[] parts = line.split("\t", -1);
-                if (parts.length < 6) {
-                    continue;
-                }
-                StoredCookie cookie = new StoredCookie();
-                cookie.name = parts[0];
-                cookie.value = parts[1];
-                cookie.domain = parts[2];
-                cookie.path = parts[3];
-                cookie.hostOnly = "1".equals(parts[4]);
-                cookie.secure = "1".equals(parts[5]);
-                if (StrUtil.isNotBlank(cookie.name)) {
-                    restored.add(cookie);
-                }
-            }
-            if (restored.isEmpty()) {
-                return false;
-            }
-            cookies.clear();
-            cookies.addAll(restored);
-            return true;
-        }
-
-        void clear() {
-            cookies.clear();
-        }
-    }
-
-    private static final class StoredCookie {
-        private String name;
-        private String value;
-        private String domain;
-        private String path;
-        private boolean hostOnly;
-        private boolean secure;
     }
 }

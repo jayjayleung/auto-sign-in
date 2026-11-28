@@ -1374,60 +1374,8 @@ public class SiemensCheckInTaskTest {
         }
     }
 
-    @Test
-    public void sendsDomainCookiesOnlyToMatchingHosts() {
-        SiemensCheckInTask.CookieJar jar = new SiemensCheckInTask.CookieJar();
-        jar.store("https://oso.siemens.com.cn/sso/idaas/ssocallback",
-                "SiemensAuth=ok; Domain=.siemens.com.cn; Path=/; Secure");
-        jar.store("https://www.ad.siemens.com.cn/MySupport/index.aspx",
-                "ASP.NET_SessionId=abc; Path=/; HttpOnly");
 
-        String supportCookie = jar.headerFor("https://www.ad.siemens.com.cn/MySupport/AjaxAPI/SignInAjax.ashx");
-        assertTrue(supportCookie.contains("SiemensAuth=ok"));
-        assertTrue(supportCookie.contains("ASP.NET_SessionId=abc"));
-        assertFalse(jar.headerFor("http://www.ad.siemens.com.cn/MySupport/index.aspx").contains("SiemensAuth"));
-        assertFalse(jar.headerFor("https://oso.siemens.com.cn/sso/idaas/ssocallback").contains("ASP.NET_SessionId"));
-        assertEquals("", jar.headerFor("https://example.com/"));
-    }
 
-    @Test
-    public void savesAndRestoresSessionCookies() throws Exception {
-        SiemensCheckInTask.CookieJar jar = new SiemensCheckInTask.CookieJar();
-        jar.store("https://oso.siemens.com.cn/sso/idaas/ssocallback",
-                "SiemensAuth=ok; Domain=.siemens.com.cn; Path=/; Secure");
-        jar.store("https://www.ad.siemens.com.cn/MySupport/index.aspx",
-                "ASP.NET_SessionId=abc; Path=/; HttpOnly");
-        java.nio.file.Path file = java.nio.file.Files.createTempFile("siemens-session", ".txt");
-        try {
-            jar.save(file);
-
-            SiemensCheckInTask.CookieJar restored = new SiemensCheckInTask.CookieJar();
-            assertTrue(restored.load(file));
-            String header = restored.headerFor("https://www.ad.siemens.com.cn/MySupport/index.aspx");
-            assertTrue(header.contains("SiemensAuth=ok"));
-            assertTrue(header.contains("ASP.NET_SessionId=abc"));
-            // domain cookie 和 secure 标记都要完整保留。
-            assertFalse(restored.headerFor("http://www.ad.siemens.com.cn/MySupport/index.aspx")
-                    .contains("SiemensAuth"));
-
-            restored.clear();
-            assertEquals("", restored.headerFor("https://www.ad.siemens.com.cn/MySupport/index.aspx"));
-        } finally {
-            java.nio.file.Files.deleteIfExists(file);
-        }
-    }
-
-    @Test
-    public void ignoresBrokenSessionFile() throws Exception {
-        java.nio.file.Path file = java.nio.file.Files.createTempFile("siemens-session", ".txt");
-        try {
-            java.nio.file.Files.write(file, "garbage-line\n".getBytes(StandardCharsets.UTF_8));
-            SiemensCheckInTask.CookieJar jar = new SiemensCheckInTask.CookieJar();
-            assertFalse(jar.load(file));
-        } finally {
-            java.nio.file.Files.deleteIfExists(file);
-        }
-    }
 
     @Test
     public void claimsCoinRewardsFromMessageCenter() {
