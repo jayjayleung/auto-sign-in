@@ -77,10 +77,13 @@ final class SiemensStatus {
         } else {
             SiteStatus.Level level = storyStreak >= STORY_STREAK_WARN ? SiteStatus.Level.BAD
                     : storyStreak > 0 ? SiteStatus.Level.WARN : SiteStatus.Level.OK;
-            if (storyStreak >= STORY_STREAK_WARN) {
-                bad = true;
-            } else if (storyStreak > 0) {
-                warn = true;
+            // 关闭期间不再投故事帖，连败不会继续增长，只是历史遗留，不该拉高级别。
+            if (!disabled) {
+                if (storyStreak >= STORY_STREAK_WARN) {
+                    bad = true;
+                } else if (storyStreak > 0) {
+                    warn = true;
+                }
             }
             signFields.add(SiteStatus.Field.of("故事连败", String.valueOf(storyStreak), level));
         }
@@ -128,7 +131,7 @@ final class SiemensStatus {
         if (lockLevel(stateDir) == SiteStatus.Level.BAD && !disabled) {
             builder.problem("账号被站点锁定");
         }
-        if (storyStreak != null && storyStreak >= STORY_STREAK_WARN) {
+        if (storyStreak != null && storyStreak >= STORY_STREAK_WARN && !disabled) {
             builder.problem("故事帖连败 " + storyStreak);
         }
         for (SiteStatus.Card card : cards) {

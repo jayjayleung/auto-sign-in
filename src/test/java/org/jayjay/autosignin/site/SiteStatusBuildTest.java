@@ -69,6 +69,19 @@ public class SiteStatusBuildTest {
     }
 
     @Test
+    public void 西门子关闭时锁定与连败都不升级级别() throws Exception {
+        Path dir = prepare();
+        writeLock(dir, "\"status\":\"locked\",\"checkedAt\":\"2026-11-28T12:00:00+08:00\"");
+        Files.write(dir.resolve("siemens-story-streak-abc.txt"), "5".getBytes(StandardCharsets.UTF_8));
+
+        SiteStatus status = SiemensStatus.build(dir, null, SiteResult.SKIPPED);
+
+        assertEquals("关闭期间历史遗留的连败与锁定不影响任何动作",
+                SiteStatus.Level.MUTE, status.level());
+        assertTrue(status.problems().isEmpty());
+    }
+
+    @Test
     public void 简单站点按配置关闭显示为未知而不是有问题() throws Exception {
         Path dir = prepare();
 
