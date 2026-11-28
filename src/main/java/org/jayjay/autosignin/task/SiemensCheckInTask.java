@@ -3,6 +3,8 @@ package org.jayjay.autosignin.task;
 import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import org.jayjay.autosignin.state.StateStore;
+import org.jayjay.autosignin.util.AiClient;
+import org.jayjay.autosignin.util.TextUtil;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
 import cn.hutool.json.JSONArray;
@@ -242,6 +244,8 @@ public class SiemensCheckInTask extends CheckInTask {
     private volatile SiemensPipeline pipeline;
     /** 指向真实站点时才复用并保存会话，测试用的假站点不落盘。 */
     private final boolean sessionReuseEnabled;
+    /** 外部文案接口的共用客户端；请求构造与错误分类都在 util.AiClient 里。 */
+    private final AiClient aiClient;
 
     public SiemensCheckInTask() {
         this(Options.fromEnvironment().asMap(), DEFAULT_SUPPORT_BASE_URL, true);
@@ -259,6 +263,7 @@ public class SiemensCheckInTask extends CheckInTask {
         this.dailyTasksByDefault = dailyTasksByDefault;
         // 只有指向真实站点的实例才复用会话；测试用的本地假站点不落盘，避免相互串会话。
         this.sessionReuseEnabled = DEFAULT_SUPPORT_BASE_URL.equals(this.supportBaseUrl);
+        this.aiClient = new AiClient(environment, "");
     }
 
     /** 用账号密码走一遍 ONEID 登录流程；成功返回 null，失败返回原因。 */
@@ -1523,48 +1528,16 @@ public class SiemensCheckInTask extends CheckInTask {
      * 调外部 OpenAI 兼容接口（AI_BASE_URL / AI_API_KEY / AI_MODEL 三项通用配置）。
      * fallback 为 true 时改用 AI_FALLBACK_MODEL，未配置备用模型则仍用主模型再试一次。
      * 未配置或调用失败时返回 null，由调用方继续降级。
+     * <p>
+     * 请求构造与错误分类统一交给 {@link AiClient}：此前这里有一份精简复制，
+     * 与 {@link org.jayjay.autosignin.task.ContentBank} 里的另一份各自维护超时与重试，
+     * 改动一处很难同步到另外两处。
      */
     private String askExternalAi(String prompt, boolean fallback) {
-        String baseUrl = environment == null ? null : environment.get("AI_BASE_URL");
-        String apiKey = environment == null ? null : environment.get("AI_API_KEY");
-        String model = fallback
-                ? StrUtil.blankToDefault(environment == null ? null : environment.get("AI_FALLBACK_MODEL"),
-                environment == null ? null : environment.get("AI_MODEL"))
-                : (environment == null ? null : environment.get("AI_MODEL"));
-        if (StrUtil.isBlank(baseUrl) || StrUtil.isBlank(apiKey) || StrUtil.isBlank(model)) {
+        if (!externalAiConfigured() || aiClient == null) {
             return null;
         }
-        JSONObject payload = JSONUtil.createObj();
-        payload.set("model", model);
-        payload.set("messages", new JSONArray().put(JSONUtil.createObj()
-                .set("role", "user").set("content", prompt)));
-        // 推理模型会先消耗 token 再输出正文，给足预算否则 content 会是 null。
-        payload.set("max_tokens", 2000);
-        Map<String, String> headers = new LinkedHashMap<>();
-        headers.put("Authorization", "Bearer " + apiKey);
-        HttpResult result;
-        try {
-            result = post(trimTrailingSlash(baseUrl) + "/chat/completions",
-                    payload.toString(), "application/json;charset=UTF-8", headers, AI_TIMEOUT_MILLIS);
-        } catch (RuntimeException e) {
-            // 超时、连接被重置都以异常形式抛出。必须在这里接住，否则会一路冒到调用方
-            // 直接判定 AI 不可用，连换备用模型重试的机会都没有。
-            System.out.println("[西门子] 外部 AI 调用失败（" + model + "）：" + e.getMessage() + "，继续降级");
-            return null;
-        }
-        JSONObject body = parseObject(result.body);
-        if (body == null) {
-            System.out.println("[西门子] 外部 AI HTTP " + result.status + "（" + model + "），继续降级");
-            return null;
-        }
-        JSONArray choices = body.getJSONArray("choices");
-        if (choices == null || choices.isEmpty()) {
-            System.out.println("[西门子] 外部 AI 没有返回结果，继续降级");
-            return null;
-        }
-        String content = choices.getJSONObject(0).getJSONObject("message") == null ? null
-                : choices.getJSONObject(0).getJSONObject("message").getStr("content");
-        return StrUtil.isBlank(content) ? null : StrUtil.trim(content);
+        return aiClient.completeOrNull(null, prompt, fallback, 2000, AI_TIMEOUT_MILLIS, "西门子");
     }
 
     private String askAi(String token, String prompt) {
@@ -2100,7 +2073,7 @@ public class SiemensCheckInTask extends CheckInTask {
     }
 
     static String encode(String value) {
-        return java.net.URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
+        return TextUtil.encode(value);
     }
 
     static String cleanTitle(String value) {
@@ -2173,14 +2146,7 @@ public class SiemensCheckInTask extends CheckInTask {
     }
 
     private static String trimTrailingSlash(String url) {
-        if (url == null) {
-            return "";
-        }
-        String trimmed = url.trim();
-        while (trimmed.endsWith("/")) {
-            trimmed = trimmed.substring(0, trimmed.length() - 1);
-        }
-        return trimmed;
+        return TextUtil.trimTrailingSlash(url);
     }
 
     static final class Page {

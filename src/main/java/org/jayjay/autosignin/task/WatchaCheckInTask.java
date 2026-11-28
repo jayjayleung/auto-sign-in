@@ -10,6 +10,7 @@ import cn.hutool.json.JSONUtil;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.NotificationSection;
 import org.jayjay.autosignin.state.StateStore;
+import org.jayjay.autosignin.util.TextUtil;
 
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
@@ -1486,11 +1487,7 @@ public class WatchaCheckInTask extends CheckInTask {
     }
 
     private static String encode(String value) {
-        try {
-            return URLEncoder.encode(value, "UTF-8");
-        } catch (UnsupportedEncodingException e) {
-            return value;
-        }
+        return TextUtil.encode(value);
     }
 
     private String login(String username, String password) {
@@ -1673,10 +1670,8 @@ public class WatchaCheckInTask extends CheckInTask {
     }
 
     private static String trimTrailingSlash(String value) {
-        if (StrUtil.isBlank(value)) {
-            return DEFAULT_BASE_URL;
-        }
-        return value.endsWith("/") ? value.substring(0, value.length() - 1) : value;
+        // 空值回落默认站点是这个站点特有的语义，工具类不做这种猜测。
+        return StrUtil.isBlank(value) ? DEFAULT_BASE_URL : TextUtil.trimTrailingSlash(value);
     }
 
     private static final class QuestRun {

@@ -127,10 +127,19 @@ public class MainApplicationTest {
 
     @Test
     public void 正常任务原样返回自己的结果() {
+        // 用「不发请求、直接声明跳过」的替身：不能依赖进程环境里恰好没配账号，
+        // 否则开发机上有 .env 时这条测试会真的去登录站点。
+        CheckInTask skipping = new MoDbCheckInTask() {
+            @Override
+            public CheckInTask run() {
+                markSkipped();
+                return this;
+            }
+        };
         NotificationSection section = MainApplication.runSite(
-                new FakeSite("modb", "墨天轮签到", new MoDbCheckInTask()));
+                new FakeSite("modb", "墨天轮签到", skipping));
 
-        // 没配置账号时任务自身会跳过：不参与通知，但标题与状态要保留给快照。
+        // 主动跳过时不参与通知，但标题与状态要保留给快照。
         assertFalse(section.hasContent());
         assertEquals("墨天轮签到", section.getTitle());
         assertEquals("跳过不是失败", SiteResult.SKIPPED, section.getResult());
@@ -152,7 +161,15 @@ public class MainApplicationTest {
     @Test
     public void 快照写失败不影响通知结果() {
         // stateDir 传 null：写入方会安静返回 null，不该抛异常打断整轮运行。
-        SiteModule site = new FakeSite("modb", "墨天轮签到", new MoDbCheckInTask());
+        // 任务用「直接跳过」的替身，避免依赖进程环境、也避免真的去登录站点。
+        CheckInTask skipping = new MoDbCheckInTask() {
+            @Override
+            public CheckInTask run() {
+                markSkipped();
+                return this;
+            }
+        };
+        SiteModule site = new FakeSite("modb", "墨天轮签到", skipping);
         NotificationSection section = MainApplication.runSite(site);
 
         site.publishStatus(null, null, section.getResult());

@@ -2,6 +2,7 @@ package org.jayjay.autosignin.task;
 
 import cn.hutool.core.util.StrUtil;
 import org.jayjay.autosignin.state.StateStore;
+import org.jayjay.autosignin.util.AiClient;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
 import cn.hutool.json.JSONArray;
@@ -85,11 +86,14 @@ final class ContentBank {
 
     private final SiemensCheckInTask task;
     private final Path file;
+    /** 文案接口客户端；请求构造与错误分类都在 util.AiClient 里。 */
+    private final AiClient aiClient;
     private JSONArray items;
 
     ContentBank(SiemensCheckInTask task, Path file) {
         this.task = task;
         this.file = file;
+        this.aiClient = new AiClient(task.environment(), "");
     }
 
     /**
@@ -278,10 +282,8 @@ final class ContentBank {
      */
     private List<String[]> generate(String kind, int count, long deadline, boolean reserveFallback) {
         load();
-        String baseUrl = env("AI_BASE_URL");
-        String apiKey = env("AI_API_KEY");
         String model = env("AI_MODEL");
-        if (StrUtil.isBlank(baseUrl) || StrUtil.isBlank(apiKey) || StrUtil.isBlank(model)) {
+        if (!aiClient.isReady() || StrUtil.isBlank(model)) {
             System.out.println("[西门子] 未配置 AI_BASE_URL/AI_API_KEY/AI_MODEL，无法生成内容");
             return new ArrayList<>();
         }
@@ -308,7 +310,7 @@ final class ContentBank {
         }
         List<String[]> result = primaryTimeout <= 0
                 ? new ArrayList<>()
-                : generateOnce(baseUrl, apiKey, model, prompt, primaryTimeout);
+                : generateOnce(model, prompt, primaryTimeout);
         if (!result.isEmpty()) {
             return result;
         }
@@ -324,7 +326,7 @@ final class ContentBank {
             return result;
         }
         System.out.println("[西门子] 主模型生成失败，改用备用模型 " + fallback + " 重试");
-        return generateOnce(baseUrl, apiKey, fallback, prompt, fallbackTimeout);
+        return generateOnce(fallback, prompt, fallbackTimeout);
     }
 
     /**
@@ -350,44 +352,21 @@ final class ContentBank {
         return (int) Math.min(limit, remaining);
     }
 
-    /** 用指定模型请求一次，返回解析后的内容列表；任何失败都返回空列表。 */
-    private List<String[]> generateOnce(String baseUrl, String apiKey, String model, String prompt,
-                                        int timeoutMillis) {
+    /**
+     * 用指定模型请求一次，返回解析后的内容列表；任何失败都返回空列表。
+     * <p>
+     * 分批、预算与备用模型的选择仍由本类负责（那是内容库特有的调度），
+     * 但「怎么发这个请求」交给 {@link AiClient}：此前这里有一份精简的
+     * {@code /chat/completions} 复制，与西门子兜底那条各维护一套超时与错误处理。
+     */
+    private List<String[]> generateOnce(String model, String prompt, int timeoutMillis) {
         List<String[]> result = new ArrayList<>();
-        JSONObject payload = JSONUtil.createObj();
-        payload.set("model", model);
-        payload.set("messages", new JSONArray().put(JSONUtil.createObj()
-                .set("role", "user").set("content", prompt)));
-        // 推理模型先消耗 token 再出正文，预算给足否则 content 会是 null。
-        // 上限可按模型调整：部分模型（如 gpt-4o）上限较低，超出会直接报错。
-        payload.set("max_tokens", maxTokens());
-        Map<String, String> headers = new LinkedHashMap<>();
-        headers.put("Authorization", "Bearer " + apiKey);
-        headers.put("Content-Type", "application/json;charset=UTF-8");
-        String url = StrUtil.removeSuffix(baseUrl, "/") + "/chat/completions";
-        try {
-            HttpResponse response = HttpRequest.post(url).body(payload.toString())
-                    .headerMap(headers, true).timeout(timeoutMillis).execute();
-            if (response.getStatus() != 200) {
-                System.out.println("[西门子] 生成内容 HTTP " + response.getStatus() + "（" + model + "）"
-                        + "：" + StrUtil.maxLength(response.body(), 200));
-                return result;
-            }
-            JSONObject body = JSONUtil.parseObj(response.body());
-            JSONArray choices = body.getJSONArray("choices");
-            if (choices == null || choices.isEmpty()) {
-                return result;
-            }
-            String content = choices.getJSONObject(0).getJSONObject("message") == null ? null
-                    : choices.getJSONObject(0).getJSONObject("message").getStr("content");
-            if (StrUtil.isBlank(content)) {
-                return result;
-            }
-            return parseItems(content);
-        } catch (Exception e) {
-            System.out.println("[西门子] 生成内容异常（" + model + "）：" + e.getMessage());
+        String content = aiClient.completeOrNull(null, prompt, model, maxTokens(),
+                timeoutMillis, "西门子");
+        if (StrUtil.isBlank(content)) {
             return result;
         }
+        return parseItems(content);
     }
 
     /** 解析 AI 返回的 JSON 数组，容忍 ```json 包裹和少量杂字。 */

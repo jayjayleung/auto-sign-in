@@ -192,6 +192,39 @@ public class ArchitectureTest {
         }
     }
 
+    /**
+     * AI 接口调用只允许出现在 {@code util.AiClient}。
+     * <p>
+     * 改造前三处各拼一份 {@code /chat/completions}：AiClient、ContentBank、
+     * SiemensCheckInTask，超时与错误处理各自维护，改一处很难同步到另外两处。
+     */
+    @Test
+    public void AI调用统一走AiClient() throws Exception {
+        List<String> offenders = new ArrayList<String>();
+        for (Path file : javaFiles(sourceRoot())) {
+            String relative = sourceRoot().relativize(file).toString().replace('\\', '/');
+            if (relative.endsWith("util/AiClient.java")) {
+                continue;
+            }
+            String source = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            for (String line : source.split("\n")) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("*") || trimmed.startsWith("//")) {
+                    continue;
+                }
+                // 只认真正的请求拼接，注释里解释历史不算。
+                if (trimmed.contains("\"/chat/completions\"") || trimmed.contains("\"/responses\"")) {
+                    offenders.add(relative);
+                    break;
+                }
+            }
+        }
+        if (!offenders.isEmpty()) {
+            fail("AI 请求必须走 util.AiClient，以下文件自己拼了端点：\n  "
+                    + String.join("\n  ", offenders));
+        }
+    }
+
     /** 全部 main 源文件。 */
     private static List<Path> javaFiles(Path root) throws IOException {
         List<Path> files = new ArrayList<Path>();

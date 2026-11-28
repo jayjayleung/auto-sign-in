@@ -109,6 +109,72 @@ public class AiClient {
         return message.getStr("content");
     }
 
+    /**
+     * 容错版：任何失败都返回 {@code null} 而不是抛异常，并可用自定义 max_tokens 与超时。
+     * <p>
+     * 西门子的内容库补货与内容库批量生成都需要「失败就降级、别打断整轮」，
+     * 因此把这段逻辑收在这里，避免第二、第三份 {@code /chat/completions} 拼接。
+     *
+     * @param system    系统提示；为 null 时只发 user 消息
+     * @param user      用户提示
+     * @param fallback  是否使用备用模型
+     * @param maxTokens 输出 token 上限
+     * @param timeout   超时毫秒
+     * @param logTag    失败日志前缀，便于区分是哪个任务在调用
+     * @return 模型输出的正文；未配置或调用失败返回 null
+     */
+    public String completeOrNull(String system, String user, boolean fallback,
+                                 int maxTokens, int timeout, String logTag) {
+        return completeOrNull(system, user, modelName(fallback), maxTokens, timeout, logTag);
+    }
+
+    /**
+     * 指定模型名调用：内容库补货要按自己的预算在多个模型间切换，
+     * 不能只靠「主模型 / 备用模型」这一层抽象。
+     */
+    public String completeOrNull(String system, String user, String model,
+                                 int maxTokens, int timeout, String logTag) {
+        if (!isReady() || StrUtil.isBlank(model)) {
+            return null;
+        }
+        JSONArray messages = new JSONArray();
+        if (StrUtil.isNotBlank(system)) {
+            messages.add(JSONUtil.createObj().set("role", "system").set("content", system));
+        }
+        messages.add(JSONUtil.createObj().set("role", "user").set("content", user));
+        JSONObject payload = JSONUtil.createObj()
+                .set("model", model)
+                .set("max_tokens", maxTokens <= 0 ? 2000 : maxTokens)
+                .set("messages", messages);
+        try {
+            JSONObject json = request(chatEndpoint(baseUrl), payload, timeout <= 0 ? CHAT_TIMEOUT : timeout);
+            String content = contentOf(json, model);
+            return StrUtil.isBlank(content) ? null : StrUtil.trim(content);
+        } catch (RuntimeException e) {
+            // 超时、连接重置、服务返回错误都以异常形式上来。这里必须接住：
+            // 调用方要靠 null 走降级，不能让异常冒到任务主流程。
+            System.out.println("[" + logTag + "] " + briefMessage(e) + "，继续降级");
+            return null;
+        }
+    }
+
+    /** 从响应里取正文；结构与失败原因都按同一套规则判定。 */
+    private static String contentOf(JSONObject json, String model) {
+        JSONArray choices = json.getJSONArray("choices");
+        if (choices == null || choices.isEmpty()) {
+            System.out.println("[AI] 服务没有返回文案（" + model + "）");
+            return null;
+        }
+        JSONObject message = choices.getJSONObject(0).getJSONObject("message");
+        if (message == null || StrUtil.isBlank(message.getStr("content"))) {
+            String finish = choices.getJSONObject(0).getStr("finish_reason");
+            System.out.println("[AI] " + ("length".equals(finish) ? "输出被长度限制截断" : "服务没有返回文案")
+                    + "（" + model + "）");
+            return null;
+        }
+        return message.getStr("content");
+    }
+
     /** 判断错误是否由 response_format 参数造成，只有这类错误才值得去掉参数重试。 */
     static boolean rejectsJsonMode(String message) {
         if (StrUtil.isBlank(message)) {

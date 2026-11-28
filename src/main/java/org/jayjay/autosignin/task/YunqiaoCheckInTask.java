@@ -1,6 +1,7 @@
 package org.jayjay.autosignin.task;
 
 import org.jayjay.autosignin.config.Options;
+import org.jayjay.autosignin.util.TextUtil;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
@@ -313,7 +314,7 @@ public class YunqiaoCheckInTask extends CheckInTask {
     }
 
     private static String trimTrailingSlash(String value) {
-        return value.endsWith("/") ? value.substring(0, value.length() - 1) : value;
+        return TextUtil.trimTrailingSlash(value);
     }
 
     private static String safeMessage(String message) {

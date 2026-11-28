@@ -280,6 +280,90 @@ public class AiClientTest {
                 new WebSearchClient("http://127.0.0.1:" + server.getAddress().getPort() + "/search"));
     }
 
+    // ==================== 容错入口 ====================
+
+    /**
+     * 容错入口是给「失败就降级」的调用方用的：内容库补货与西门子兜底文案。
+     * 它们不能因为一次超时就把异常冒到任务主流程。
+     */
+    @Test
+    public void completeOrNull返回正文并带上指定模型与token上限() {
+        chatBody = chatResponse("生成的内容").toString();
+
+        String result = client().completeOrNull(null, "写一段文案", "custom-model", 1234, 5000, "测试");
+
+        assertEquals("生成的内容", result);
+        JSONObject body = chatRequestBody.get();
+        assertEquals("custom-model", body.getStr("model"));
+        assertEquals(1234, body.getInt("max_tokens").intValue());
+    }
+
+    @Test
+    public void completeOrNull带系统提示时发两条消息() {
+        client().completeOrNull("你是技术作者", "写一段", "m", 100, 5000, "测试");
+
+        JSONArray messages = chatRequestBody.get().getJSONArray("messages");
+        assertEquals(2, messages.size());
+        assertEquals("system", messages.getJSONObject(0).getStr("role"));
+        assertEquals("你是技术作者", messages.getJSONObject(0).getStr("content"));
+        assertEquals("user", messages.getJSONObject(1).getStr("role"));
+    }
+
+    @Test
+    public void completeOrNull不给系统提示时只发一条消息() {
+        client().completeOrNull(null, "写一段", "m", 100, 5000, "测试");
+
+        JSONArray messages = chatRequestBody.get().getJSONArray("messages");
+        assertEquals("没有系统提示就不该凭空加一条空消息", 1, messages.size());
+        assertEquals("user", messages.getJSONObject(0).getStr("role"));
+    }
+
+    @Test
+    public void completeOrNull在服务报错时返回null而不是抛异常() {
+        chatBody = JSONUtil.createObj()
+                .set("error", JSONUtil.createObj().set("message", "额度不足")).toString();
+
+        assertNull("调用方要靠 null 走降级，不能抛", client().completeOrNull(null, "x", "m", 100, 5000, "测试"));
+    }
+
+    @Test
+    public void completeOrNull在模型没给正文时返回null() {
+        chatBody = JSONUtil.createObj().set("choices", JSONUtil.createArray()).toString();
+
+        assertNull(client().completeOrNull(null, "x", "m", 100, 5000, "测试"));
+    }
+
+    @Test
+    public void completeOrNull在未配置时直接返回null() {
+        AiClient empty = new AiClient(new HashMap<String, String>(), "");
+
+        assertNull(empty.completeOrNull(null, "x", "m", 100, 5000, "测试"));
+    }
+
+    @Test
+    public void completeOrNull在模型名为空时返回null() {
+        assertNull(client().completeOrNull(null, "x", "", 100, 5000, "测试"));
+    }
+
+    @Test
+    public void completeOrNull连不上服务时返回null() {
+        environment.put("AI_BASE_URL", "http://127.0.0.1:1/v1");
+
+        assertNull(client().completeOrNull(null, "x", "m", 100, 2000, "测试"));
+    }
+
+    /** 布尔重载用于「主模型 / 备用模型」这一层，未配置备用模型时回落主模型。 */
+    @Test
+    public void completeOrNull布尔重载按fallback切换模型() {
+        environment.put("AI_FALLBACK_MODEL", "backup-model");
+
+        client().completeOrNull(null, "x", true, 100, 5000, "测试");
+        assertEquals("backup-model", chatRequestBody.get().getStr("model"));
+
+        client().completeOrNull(null, "x", false, 100, 5000, "测试");
+        assertEquals("test-model", chatRequestBody.get().getStr("model"));
+    }
+
     private static JSONObject functionResponse(String name, String arguments) {
         return JSONUtil.createObj().set("status", "completed").set("output", JSONUtil.createArray()
                 .put(JSONUtil.createObj().set("type", "function_call").set("status", "completed")
