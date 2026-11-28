@@ -564,7 +564,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, aiRequests.get());
         assertEquals(0, reviewRequests.get());
         assertEquals(0, discussRequests.get());
-        assertEquals("今日猹评：今日已完成\n本周猹评：1/3\n本周帖子：3/3",
+        assertEquals("今日猹评：今日已完成\n本周猹评：1/3（今日已完成，周任务还差 2 条）\n本周帖子：已完成 3/3",
                 task.getMessageBlocks().get(1).toString());
     }
 

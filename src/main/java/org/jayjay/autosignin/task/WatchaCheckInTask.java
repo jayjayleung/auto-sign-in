@@ -634,7 +634,10 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("今日猹评：今日已完成");
             JSONObject weekly = items.getJSONObject("weekly.review");
             if (weekly != null) {
-                run.block.addLine("本周猹评：", numberValue(weekly.getJSONObject("state"), "count") + "/" + WEEKLY_TIERS);
+                int weeklyCount = numberValue(weekly.getJSONObject("state"), "count");
+                run.block.addLine("本周猹评：" + weeklyCount + "/" + WEEKLY_TIERS
+                        + (weeklyCount >= WEEKLY_TIERS ? "（已完成）" : "（今日已完成，周任务还差 "
+                        + (WEEKLY_TIERS - weeklyCount) + " 条）"));
             }
             return;
         }
@@ -689,9 +692,6 @@ public class WatchaCheckInTask extends CheckInTask {
             return;
         }
         LoadedProduct target = picked.product;
-        if (!picked.fromQuest) {
-            run.block.addLine("今日猹评：写的是普通产品（今日任务奖励不领）");
-        }
         WatchaReviewPlan.Persona persona = WatchaReviewPlan.Persona.of(environment.get(PERSONA_KEY));
         WatchaReviewPlan plan = optionEnabled(FORCE_KEY, new MessageBlock())
                 ? WatchaReviewPlan.planForced(LocalDate.now(Clock.SHANGHAI), target.id,
@@ -699,9 +699,13 @@ public class WatchaCheckInTask extends CheckInTask {
                 : WatchaReviewPlan.plan(LocalDate.now(Clock.SHANGHAI), target.id, quietWeekRate(),
                         intOption(REVIEW_DELAY_KEY, 25), persona, accountWeekSeed());
         if (plan.skip) {
-            run.block.addLine("今日猹评：今天不写");
+            // 先判计划再报目标：否则会出现「写的是普通产品」紧跟「今天不写」的自相矛盾。
+            run.block.addLine("今日猹评：今天不写（按节奏模型跳过，非故障）");
             System.out.println("[观猹] 今日猹评跳过");
             return;
+        }
+        if (!picked.fromQuest) {
+            run.block.addLine("今日猹评：目标不是当日推荐位（今日奖励不领）");
         }
         System.out.println("[观猹] 猹评计划：" + plan + "，产品 " + sanitize(target.name));
         TrialCapture trial = captureTrial(target);
@@ -1343,12 +1347,12 @@ public class WatchaCheckInTask extends CheckInTask {
         }
         int count = numberValue(quest.getJSONObject("state"), "count");
         if (count >= WEEKLY_TIERS) {
-            run.block.addLine("本周帖子：", WEEKLY_TIERS + "/" + WEEKLY_TIERS);
+            // 「3/3」看不出好坏，直接说完成。
+            run.block.addLine("本周帖子：已完成 " + WEEKLY_TIERS + "/" + WEEKLY_TIERS);
             return;
         }
         if (postedToday(token)) {
-            run.block.addLine("本周帖子：今日已发过");
-            run.block.addLine("本周帖子：", count + "/" + WEEKLY_TIERS);
+            run.block.addLine("本周帖子：今日已发过（本周 " + count + "/" + WEEKLY_TIERS + "）");
             return;
         }
         Set<Integer> ids = recommendedIds(items.getJSONObject("daily.product_review"));
