@@ -135,18 +135,37 @@ final class SimpleStatus {
         return fields;
     }
 
+    static SiteStatus build(String site, String title, SiteResult result) {
+        SiteStatus.Level level = levelOf(result);
+        String text = textOf(result);
+        List<SiteStatus.Field> fields = new ArrayList<SiteStatus.Field>();
+        fields.add(SiteStatus.Field.of("本次结果", text, level));
+
+        SiteStatus.Builder builder = SiteStatus.builder(site)
+                .title(title)
+                .updatedAt(StatusFiles.now())
+                .level(level)
+                .headline(text)
+                .card(SiteStatus.Card.of("本次运行", fields));
+        if (result == SiteResult.FAILED) {
+            builder.problem("本次签到失败");
+        }
+        return builder.build();
+    }
+
+    /** 按配置关闭是用户的主动选择，显示成「未知」级提示，不算问题。 */
     private static SiteStatus.Level levelOf(SiteResult result) {
         if (result == SiteResult.FAILED) {
             return SiteStatus.Level.BAD;
         }
-        return result == SiteResult.SKIPPED ? SiteStatus.Level.WARN : SiteStatus.Level.OK;
+        return result == SiteResult.SKIPPED ? SiteStatus.Level.MUTE : SiteStatus.Level.OK;
     }
 
     private static String textOf(SiteResult result) {
         if (result == SiteResult.FAILED) {
             return "签到失败";
         }
-        return result == SiteResult.SKIPPED ? "已跳过" : "正常";
+        return result == SiteResult.SKIPPED ? "已按配置关闭" : "正常";
     }
 
     /** 供只有「本次结果」的站点复用：把快照写进状态目录。 */

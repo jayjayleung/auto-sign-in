@@ -44,6 +44,9 @@ final class SiemensStatus {
                 .title("西门子签到")
                 .updatedAt(StatusFiles.now());
 
+        // 按配置关闭时不该报「未执行」：那是用户主动关的，不是异常。
+        boolean disabled = result == SiteResult.SKIPPED;
+
         List<SiteStatus.Card> cards = new ArrayList<SiteStatus.Card>();
         boolean warn = false;
         boolean bad = false;
@@ -58,8 +61,15 @@ final class SiemensStatus {
         Path session = StatusFiles.latest(stateDir, SESSION_PREFIX);
 
         List<SiteStatus.Field> signFields = new ArrayList<SiteStatus.Field>();
-        signFields.add(SiteStatus.Field.of("今日已执行", ranToday ? "是" : "否",
-                ranToday ? SiteStatus.Level.OK : SiteStatus.Level.WARN));
+        if (disabled) {
+            signFields.add(SiteStatus.Field.of("状态", "已按配置关闭", SiteStatus.Level.MUTE));
+        } else {
+            signFields.add(SiteStatus.Field.of("今日已执行", ranToday ? "是" : "否",
+                    ranToday ? SiteStatus.Level.OK : SiteStatus.Level.WARN));
+            if (!ranToday) {
+                warn = true;
+            }
+        }
         signFields.add(SiteStatus.Field.of("最近执行", StrUtil.isBlank(ranDate) ? "—" : ranDate));
         signFields.add(SiteStatus.Field.of("挑战日期", StrUtil.isBlank(challengeDate) ? "—" : challengeDate));
         if (storyStreak == null) {
@@ -85,11 +95,14 @@ final class SiemensStatus {
         SiteStatus.Card lockCard = lockCard(stateDir);
         if (lockCard != null) {
             cards.add(lockCard);
-            SiteStatus.Level lockLevel = lockLevel(stateDir);
-            if (lockLevel == SiteStatus.Level.BAD) {
-                bad = true;
-            } else if (lockLevel == SiteStatus.Level.WARN) {
-                warn = true;
+            // 关闭期间锁定不影响任何动作，只展示不升级级别。
+            if (!disabled) {
+                SiteStatus.Level lockLevel = lockLevel(stateDir);
+                if (lockLevel == SiteStatus.Level.BAD) {
+                    bad = true;
+                } else if (lockLevel == SiteStatus.Level.WARN) {
+                    warn = true;
+                }
             }
         }
 
@@ -109,10 +122,10 @@ final class SiemensStatus {
         if (result == SiteResult.FAILED) {
             bad = true;
             builder.problem("本次签到失败");
-        } else if (result == SiteResult.SKIPPED) {
-            warn = true;
         }
-        if (lockLevel(stateDir) == SiteStatus.Level.BAD) {
+        // 站点锁定时即便签到能过，提问/发帖/兑换也全被拦，是真正需要处理的问题。
+        // 但按配置关闭时锁定不影响任何事，只作提示，不进问题列表。
+        if (lockLevel(stateDir) == SiteStatus.Level.BAD && !disabled) {
             builder.problem("账号被站点锁定");
         }
         if (storyStreak != null && storyStreak >= STORY_STREAK_WARN) {
@@ -121,11 +134,11 @@ final class SiemensStatus {
         for (SiteStatus.Card card : cards) {
             builder.card(card);
         }
-        SiteStatus.Level overall = bad ? SiteStatus.Level.BAD : warn ? SiteStatus.Level.WARN : SiteStatus.Level.OK;
-        return builder
-                .level(overall)
-                .headline(ranToday ? "今日已执行" : "今日未执行")
-                .build();
+        SiteStatus.Level overall = bad ? SiteStatus.Level.BAD : warn ? SiteStatus.Level.WARN
+                : disabled ? SiteStatus.Level.MUTE : SiteStatus.Level.OK;
+        String headline = disabled ? "已按配置关闭"
+                : ranToday ? "今日已执行" : "今日未执行";
+        return builder.level(overall).headline(headline).build();
     }
 
     /** 锁定状态，供总体判定与问题列表复用。 */

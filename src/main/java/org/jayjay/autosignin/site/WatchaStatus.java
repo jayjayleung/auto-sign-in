@@ -40,6 +40,8 @@ final class WatchaStatus {
                 .title("观猹签到")
                 .updatedAt(StatusFiles.now());
 
+        // 按配置关闭时不把「无会话」「无台账」算成提示：那些是没跑过的正常结果。
+        boolean disabled = result == SiteResult.SKIPPED;
         boolean warn = false;
         boolean bad = false;
         List<SiteStatus.Card> cards = new ArrayList<SiteStatus.Card>();
@@ -63,11 +65,11 @@ final class WatchaStatus {
                         jwtExpiry(saved.getStr("access_token"))));
             } catch (Exception e) {
                 sessionFields.add(SiteStatus.Field.of("状态", "会话文件解析失败", SiteStatus.Level.WARN));
-                warn = true;
+                warn = warn || !disabled;
             }
         } else {
             sessionFields.add(SiteStatus.Field.of("会话", "无", SiteStatus.Level.WARN));
-            warn = true;
+            warn = warn || !disabled;
         }
         cards.add(SiteStatus.Card.of("会话", sessionFields));
 
@@ -112,15 +114,15 @@ final class WatchaStatus {
         if (result == SiteResult.FAILED) {
             bad = true;
             builder.problem("本次签到失败");
-        } else if (result == SiteResult.SKIPPED) {
-            warn = true;
         }
         for (SiteStatus.Card card : cards) {
             builder.card(card);
         }
-        SiteStatus.Level overall = bad ? SiteStatus.Level.BAD : warn ? SiteStatus.Level.WARN : SiteStatus.Level.OK;
+        // 按配置关闭是主动选择，显示为「未知」级提示，不算问题也不算正常。
+        SiteStatus.Level overall = bad ? SiteStatus.Level.BAD : warn ? SiteStatus.Level.WARN
+                : disabled ? SiteStatus.Level.MUTE : SiteStatus.Level.OK;
         return builder.level(overall)
-                .headline(bad ? "需要处理" : warn ? "有提示" : "正常")
+                .headline(disabled ? "已按配置关闭" : bad ? "需要处理" : warn ? "有提示" : "正常")
                 .build();
     }
 
