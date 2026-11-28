@@ -77,7 +77,6 @@ public class SiemensCheckInTask extends CheckInTask {
      * 让「回帖、评论、回答」这类必须贴合原文的任务有机会做完，而不是一超时就整项跳过。
      */
     private static final int AI_TIMEOUT_MILLIS = 100_000;
-    private static final int MAX_REDIRECTS = 10;
     /** 同类提交之间的最小间隔，站点规则要求提问/回答/评论间隔至少 2 分钟。 */
     private static final long MIN_INTERVAL_MILLIS = 120_000L;
     private static final String GROUP_FORUM = "forum";
@@ -194,6 +193,8 @@ public class SiemensCheckInTask extends CheckInTask {
     private final String entryUrl;
     private final String signUrl;
     private final SiemensCookieJar cookies = new SiemensCookieJar();
+    /** HTTP 通道：请求装配、重定向跟随、会话 Cookie 都在这里。 */
+    private final SiemensHttp http = new SiemensHttp(cookies, userAgent);
     private final Map<String, Long> lastSubmitAt = new HashMap<>();
     private final boolean dailyTasksByDefault;
 
@@ -1716,55 +1717,30 @@ public class SiemensCheckInTask extends CheckInTask {
     // ==================== 请求与工具 ====================
 
     HttpResult get(String url) {
-        return exchange("GET", url, null, null, null, TIMEOUT_MILLIS);
+        return wrap(http.get(url));
     }
 
     /** 带自定义头的 GET：评论区等接口需要 Referer 指回帖子详情页。 */
     HttpResult get(String url, Map<String, String> headers) {
-        return exchange("GET", url, null, null, headers, TIMEOUT_MILLIS);
+        return wrap(http.get(url, headers));
     }
 
     HttpResult post(String url, String body, Map<String, String> headers) {
-        return exchange("POST", url, body, "application/x-www-form-urlencoded", headers, TIMEOUT_MILLIS);
+        return wrap(http.post(url, body, headers));
     }
 
     HttpResult post(String url, String body, String contentType, Map<String, String> headers, int timeoutMillis) {
-        return exchange("POST", url, body, contentType, headers, timeoutMillis);
+        return wrap(http.post(url, body, contentType, headers, timeoutMillis));
     }
 
     Page follow(String url) {
-        String current = url;
-        for (int i = 0; i < MAX_REDIRECTS; i++) {
-            HttpResult result = get(current);
-            if (result.status >= 300 && result.status < 400 && StrUtil.isNotBlank(result.location)) {
-                current = resolveUrl(current, result.location.trim());
-                continue;
-            }
-            return new Page(current, result.body);
-        }
-        return null;
+        SiemensHttp.Page page = http.follow(url);
+        return page == null ? null : new Page(page.url, page.body);
     }
 
-    private HttpResult exchange(String method, String url, String body, String contentType,
-                                Map<String, String> headers, int timeoutMillis) {
-        HttpRequest request = "POST".equals(method) ? HttpRequest.post(url) : HttpRequest.get(url);
-        // cookie("") 关闭 Hutool 全局 Cookie，避免把别的站点会话带进来；本任务自己维护 Cookie。
-        request.cookie(StrUtil.blankToDefault(cookies.headerFor(url), ""))
-                .setFollowRedirects(false)
-                .timeout(timeoutMillis)
-                .header("User-Agent", userAgent);
-        if (headers != null) {
-            request.headerMap(headers, true);
-        }
-        if (body != null) {
-            request.body(body);
-        }
-        if (contentType != null) {
-            request.contentType(contentType);
-        }
-        HttpResponse response = request.execute();
-        cookies.store(url, response);
-        return new HttpResult(response.getStatus(), response.body(), response.header("Location"));
+    /** 把通道路由的结果包装成主类的兼容壳类型。 */
+    private static HttpResult wrap(SiemensHttp.HttpResult result) {
+        return new HttpResult(result.status, result.body, result.location);
     }
 
     private Profile loadProfile() {
@@ -2040,25 +2016,22 @@ public class SiemensCheckInTask extends CheckInTask {
         return TextUtil.trimTrailingSlash(url);
     }
 
-    static final class Page {
-        final String url;
-        final String body;
-
+    /**
+     * 兼容壳：真正的实现在 {@link SiemensHttp.Page}。
+     * <p>
+     * 动作类里有 40 处写的是 {@code SiemensCheckInTask.Page}，用一个空壳继承过去比
+     * 全局改 40 处引用更省，也保留了「这个类型属于西门子站点」的语义。
+     */
+    static final class Page extends SiemensHttp.Page {
         Page(String url, String body) {
-            this.url = url;
-            this.body = body;
+            super(url, body);
         }
     }
 
-    static final class HttpResult {
-        final int status;
-        final String body;
-        final String location;
-
+    /** 兼容壳：真正的实现在 {@link SiemensHttp.HttpResult}。 */
+    static final class HttpResult extends SiemensHttp.HttpResult {
         HttpResult(int status, String body, String location) {
-            this.status = status;
-            this.body = body;
-            this.location = location;
+            super(status, body, location);
         }
     }
 
