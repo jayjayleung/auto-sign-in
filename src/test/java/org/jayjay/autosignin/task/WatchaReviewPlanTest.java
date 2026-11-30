@@ -188,4 +188,56 @@ public class WatchaReviewPlanTest {
             assertEquals(0, WatchaReviewPlan.plan(seed, 0, 0).delayMinutes);
         }
     }
+
+    @Test
+    public void restDayExplainsWhyAndNamesTheNextActiveDay() {
+        // 线上实况（2026-11-30，账号 15913213996）：本周是静默周，只排了 1 个活跃日。
+        // 推送以前只说「推荐产品都已评过」，把设计好的空档说成了故障。
+        int weekSeed = Math.abs("15913213996".hashCode()) % 997;
+        LocalDate today = LocalDate.of(2026, 11, 30);
+        assertFalse("这天按节奏模型就该休息",
+                WatchaReviewPlan.activeOn(today.toEpochDay(), 0.3, weekSeed));
+
+        WatchaReviewPlan.Rhythm rhythm = WatchaReviewPlan.rhythmOn(today.toEpochDay(), 0.3, weekSeed);
+        assertTrue("要说明是静默周：" + rhythm.describe(), rhythm.describe().contains("静默周"));
+        assertFalse(rhythm.today);
+
+        LocalDate next = WatchaReviewPlan.nextActiveDay(today, 0.3, weekSeed);
+        assertEquals(LocalDate.of(2026, 12, 2), next);
+        assertTrue("给出的那天必须真能发", WatchaReviewPlan.activeOn(next.toEpochDay(), 0.3, weekSeed));
+        for (LocalDate day = today.plusDays(1); day.isBefore(next); day = day.plusDays(1)) {
+            assertFalse("中间不能漏掉活跃日 " + day,
+                    WatchaReviewPlan.activeOn(day.toEpochDay(), 0.3, weekSeed));
+        }
+    }
+
+    @Test
+    public void rhythmDescriptionDiffersForActiveWeek() {
+        // 活跃周里的休息日不能报成「静默周」，否则读起来像是这周都不用写。
+        boolean seenActiveWeekRest = false;
+        for (int offset = 0; offset < 400; offset++) {
+            LocalDate day = LocalDate.of(2026, 1, 1).plusDays(offset);
+            WatchaReviewPlan.Rhythm rhythm = WatchaReviewPlan.rhythmOn(day.toEpochDay(), 0.3, 7);
+            if (!rhythm.quietWeek && !rhythm.today) {
+                seenActiveWeekRest = true;
+                assertTrue("活跃周的休息日要说清是这周排期里没有今天：" + rhythm.describe(),
+                        rhythm.describe().contains("活跃周") && rhythm.describe().contains("今天不在其中"));
+            }
+        }
+        assertTrue("样本里应当出现过活跃周的休息日", seenActiveWeekRest);
+    }
+
+    @Test
+    public void nextActiveDayIsNullWhenNothingWithinTwoWeeks() {
+        // 概率为 0 时每周都排满，任意一天都是活跃日，所以从休息日出发必然能找到下一个。
+        // 反过来概率为 1 时可能整周都不排，找不到就返回 null，让推送只说「今天不写」。
+        boolean sawNull = false;
+        for (int offset = 0; offset < 60; offset++) {
+            LocalDate day = LocalDate.of(2026, 1, 1).plusDays(offset);
+            if (WatchaReviewPlan.nextActiveDay(day, 1.0, 0) == null) {
+                sawNull = true;
+            }
+        }
+        assertTrue("概率拉满时应当出现「两周内都没有活跃日」的情况", sawNull);
+    }
 }

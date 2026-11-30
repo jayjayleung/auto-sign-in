@@ -204,6 +204,17 @@ final class WatchaReviewPlan {
     }
 
     static boolean activeOn(long epochDay, double quietWeekRate, int weekSeed) {
+        return rhythmOn(epochDay, quietWeekRate, weekSeed).today;
+    }
+
+    /**
+     * 这一周的节奏：是不是静默周、排了几个活跃日、今天在不在其中。
+     * <p>
+     * 拆出来是为了让推送能说清「今天为什么不写」。以前只有一句「今天不写（按节奏模型跳过）」，
+     * 而这句话还排在挑产品之后，休息日根本走不到，推送最后报的是「推荐产品都已评过」，
+     * 读起来像故障，实际上是设计好的空档。
+     */
+    static Rhythm rhythmOn(long epochDay, double quietWeekRate, int weekSeed) {
         long block = Math.floorDiv(epochDay, 7) + weekSeed;
         Random random = new Random(mix(block * 1000003L + 71));
         boolean quiet = random.nextDouble() < clamp(quietWeekRate);
@@ -225,7 +236,49 @@ final class WatchaReviewPlan {
                 chosen++;
             }
         }
-        return picked[today];
+        return new Rhythm(quiet, activeDays, picked[today]);
+    }
+
+    /**
+     * 从某天起往后找最近一个活跃日，找不到（14 天内）返回 null。
+     * 只读节奏模型，不碰网络，也不会因为多算几天而改变当天的结论。
+     */
+    static LocalDate nextActiveDay(LocalDate from, double quietWeekRate, int weekSeed) {
+        if (from == null) {
+            return null;
+        }
+        for (int offset = 1; offset <= 14; offset++) {
+            LocalDate day = from.plusDays(offset);
+            if (activeOn(day.toEpochDay(), quietWeekRate, weekSeed)) {
+                return day;
+            }
+        }
+        return null;
+    }
+
+    /** 一周节奏的判断结果，给推送文案用。 */
+    static final class Rhythm {
+        /** 这周是静默周（几乎不写）。 */
+        final boolean quietWeek;
+        /** 这周排了几个活跃日。 */
+        final int activeDays;
+        /** 今天在不在活跃日里。 */
+        final boolean today;
+
+        Rhythm(boolean quietWeek, int activeDays, boolean today) {
+            this.quietWeek = quietWeek;
+            this.activeDays = activeDays;
+            this.today = today;
+        }
+
+        /** 例如「本周静默周，只排了 1 个活跃日」。 */
+        String describe() {
+            if (quietWeek) {
+                return activeDays <= 0 ? "本周静默周，不安排猹评"
+                        : "本周静默周，只排了 " + activeDays + " 个活跃日";
+            }
+            return "本周活跃周，排了 " + activeDays + " 个活跃日，今天不在其中";
+        }
     }
 
     private static int sampleParagraphs(Persona persona, Random random) {

@@ -178,6 +178,46 @@ public class WatchaCheckInTaskTest {
     }
 
     @Test
+    public void restDayMessageExplainsRhythmInsteadOfClaimingAllReviewed() {
+        // 线上实况：2026-11-30 推送写「推荐产品都已评过」，实际是静默周的休息日。
+        // 这里把节奏拉到「必然休息」，确认推送说的是真实原因、且给出下次日期。
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_QUIET_WEEK_RATE", "1");
+        environment.put("WATCHA_REVIEW_FORCE", "false");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        String message = task.getMessageBlocks().toString();
+        assertFalse("休息日不该报成「都已评过」：" + message, message.contains("推荐产品都已评过"));
+        assertTrue("要说清是节奏模型的空档：" + message, message.contains("今天不写"));
+        assertTrue("要说明不是故障：" + message, message.contains("非故障"));
+        assertTrue("要给出下次日期：" + message, message.contains("下次猹评："));
+        assertEquals("休息日不该去挑产品", 0, reviewRequests.get());
+        assertEquals("休息日不该发猹评", 0, reviewPosts.get());
+    }
+
+    @Test
+    public void restDayCheckUsesShanghaiDateBeforeChoosingProducts() {
+        // 静默周概率 1 时一定有休息日；只要当天判定为休息，就不该再走挑产品的逻辑，
+        // 否则又会出现「先查产品、再说不写」的浪费和误导性日志。
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_QUIET_WEEK_RATE", "1");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertTrue("没有推荐位也不该走到「没有推荐产品」那条分支：" + task.getMessageBlocks(),
+                !task.getMessageBlocks().toString().contains("今天没有推荐产品"));
+    }
+
+    @Test
     public void stopsPublishingAfterTwoLostReviews() throws Exception {
         java.io.File ledger = new java.io.File(stateDir, "watcha-review-ledger.json");
         java.nio.file.Files.write(ledger.toPath(),

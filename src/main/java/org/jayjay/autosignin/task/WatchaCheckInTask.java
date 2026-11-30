@@ -689,6 +689,21 @@ public class WatchaCheckInTask extends CheckInTask {
             return;
         }
         Set<Integer> recommended = recommendedIds(daily);
+        // 节奏判定必须排在挑产品之前：休息日根本不建 plan，以前那句「今天不写」永远打印不出来，
+        // 推送最后落到「推荐产品都已评过」，把设计好的空档说成了故障。
+        LocalDate today = LocalDate.now(Clock.SHANGHAI);
+        boolean forced = optionEnabled(FORCE_KEY, new MessageBlock());
+        if (!forced && !WatchaReviewPlan.activeOn(today.toEpochDay(), quietWeekRate(), accountWeekSeed())) {
+            WatchaReviewPlan.Rhythm rhythm = WatchaReviewPlan.rhythmOn(today.toEpochDay(),
+                    quietWeekRate(), accountWeekSeed());
+            run.block.addLine("今日猹评：今天不写（" + rhythm.describe() + "，非故障）");
+            LocalDate next = WatchaReviewPlan.nextActiveDay(today, quietWeekRate(), accountWeekSeed());
+            if (next != null) {
+                run.block.addLine("下次猹评：", next.toString());
+            }
+            System.out.println("[观猹] 今日猹评跳过（节奏模型休息日：" + rhythm.describe() + "）");
+            return;
+        }
         ReviewTarget picked = pickReviewTarget(token, recommended, run);
         if (picked == null) {
             // 「没有推荐位」和「推荐位都评过」是两回事，分开说，否则永远看不出到底是哪种情况。
@@ -699,13 +714,13 @@ public class WatchaCheckInTask extends CheckInTask {
         }
         LoadedProduct target = picked.product;
         WatchaReviewPlan.Persona persona = WatchaReviewPlan.Persona.of(environment.get(PERSONA_KEY));
-        WatchaReviewPlan plan = optionEnabled(FORCE_KEY, new MessageBlock())
-                ? WatchaReviewPlan.planForced(LocalDate.now(Clock.SHANGHAI), target.id,
+        WatchaReviewPlan plan = forced
+                ? WatchaReviewPlan.planForced(today, target.id,
                         intOption(REVIEW_DELAY_KEY, 25), persona)
-                : WatchaReviewPlan.plan(LocalDate.now(Clock.SHANGHAI), target.id, quietWeekRate(),
+                : WatchaReviewPlan.plan(today, target.id, quietWeekRate(),
                         intOption(REVIEW_DELAY_KEY, 25), persona, accountWeekSeed());
         if (plan.skip) {
-            // 先判计划再报目标：否则会出现「写的是普通产品」紧跟「今天不写」的自相矛盾。
+            // 走到这里说明强制开关和节奏判定有分歧，兜住而不是静默发出去。
             run.block.addLine("今日猹评：今天不写（按节奏模型跳过，非故障）");
             System.out.println("[观猹] 今日猹评跳过");
             return;
