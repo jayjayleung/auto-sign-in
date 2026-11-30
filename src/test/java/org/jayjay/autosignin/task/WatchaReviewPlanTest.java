@@ -240,4 +240,23 @@ public class WatchaReviewPlanTest {
         }
         assertTrue("概率拉满时应当出现「两周内都没有活跃日」的情况", sawNull);
     }
+
+    @Test
+    public void activeDayDescriptionNeverSaysTodayIsNotIncluded() {
+        // 活跃日说「今天不在其中」是自相矛盾：这句话只在休息日成立。
+        boolean seenActiveDay = false;
+        for (int offset = 0; offset < 400; offset++) {
+            LocalDate day = LocalDate.of(2026, 1, 1).plusDays(offset);
+            WatchaReviewPlan.Rhythm rhythm = WatchaReviewPlan.rhythmOn(day.toEpochDay(), 0.3, 7);
+            if (rhythm.today) {
+                seenActiveDay = true;
+                assertFalse("活跃日不能说「今天不在其中」：" + day + " → " + rhythm.describe(),
+                        rhythm.describe().contains("今天不在其中"));
+            } else {
+                assertTrue("休息日要说明今天没排上：" + day + " → " + rhythm.describe(),
+                        rhythm.describe().contains("今天不在其中"));
+            }
+        }
+        assertTrue("样本里应当出现过活跃日", seenActiveDay);
+    }
 }

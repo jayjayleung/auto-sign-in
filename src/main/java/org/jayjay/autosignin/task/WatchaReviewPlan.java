@@ -273,11 +273,11 @@ final class WatchaReviewPlan {
 
         /** 例如「本周静默周，只排了 1 个活跃日」。 */
         String describe() {
-            if (quietWeek) {
-                return activeDays <= 0 ? "本周静默周，不安排猹评"
-                        : "本周静默周，只排了 " + activeDays + " 个活跃日";
-            }
-            return "本周活跃周，排了 " + activeDays + " 个活跃日，今天不在其中";
+            String week = quietWeek
+                    ? (activeDays <= 0 ? "本周静默周，不安排猹评" : "本周静默周，只排了 " + activeDays + " 个活跃日")
+                    : "本周活跃周，排了 " + activeDays + " 个活跃日";
+            // 只在今天不是活跃日时补这句：活跃日说「今天不在其中」会自相矛盾。
+            return today ? week : week + "，今天不在其中";
         }
     }
 
