@@ -394,6 +394,11 @@ public class WatchaCheckInTask extends CheckInTask {
 
         try {
             JSONObject items = fetchQuests(token);
+            // 接任务必须排在任何「今天写不写」的判断之前：任务还没接取时站点不给 product_ids，
+            // 拿空推荐位去判「评没评过」会把「今天还没发推荐」误判成「推荐产品都已评过」。
+            if ((publishPost || publishReview) && receiveIfNeeded(items, token)) {
+                items = fetchQuests(token);
+            }
             if (publishReview) {
                 publishReview(items, token, run);
             }
@@ -404,9 +409,6 @@ public class WatchaCheckInTask extends CheckInTask {
                 remindReview(items, token, run);
             }
             if (publishPost) {
-                if (receiveIfNeeded(items, token)) {
-                    items = fetchQuests(token);
-                }
                 publishPosts(items, token, run);
             }
             // 猹评也会让每日任务变成可领取，所以只要今天写过东西就去收一次奖励，
@@ -686,9 +688,13 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("建议：", "人工看一眼账号，确认后清空 state/watcha-review-ledger.json 再恢复");
             return;
         }
-        ReviewTarget picked = pickReviewTarget(token, daily, run);
+        Set<Integer> recommended = recommendedIds(daily);
+        ReviewTarget picked = pickReviewTarget(token, recommended, run);
         if (picked == null) {
-            run.block.addLine("今日猹评：推荐产品都已评过");
+            // 「没有推荐位」和「推荐位都评过」是两回事，分开说，否则永远看不出到底是哪种情况。
+            run.block.addLine(recommended.isEmpty()
+                    ? "今日猹评：今天没有推荐产品（任务中心未给出推荐位）"
+                    : "今日猹评：推荐产品都已评过");
             return;
         }
         LoadedProduct target = picked.product;
@@ -820,27 +826,29 @@ public class WatchaCheckInTask extends CheckInTask {
      * 优先级：先按概率挑一个「自己顺手用过的」（真人不是每天刚好写推荐位那个产品），
      * 再退回到今日推荐列表里第一个还没评过的。
      * <p>
-     * 返回 null 表示推荐位全都评过了，调用方据此收尾。
+     * 返回 null 表示没有可写的目标：推荐位为空（任务没接取或当天没给推荐）或全都评过了，
+     * 调用方据此收尾并区分这两种情况。
      */
-    private ReviewTarget pickReviewTarget(String token, JSONObject daily, QuestRun run) {
+    private ReviewTarget pickReviewTarget(String token, Set<Integer> recommended, QuestRun run) {
         Random pick = new Random(WatchaReviewPlan.mix(WatchaReviewPlan.seed(LocalDate.now(Clock.SHANGHAI), 733)));
         if (pick.nextDouble() < doubleOption(OFF_QUEST_KEY, 0.15)) {
             LoadedProduct product = randomReviewedProduct(token, run);
             if (product != null) {
-                return new ReviewTarget(product, true);
+                // 普通产品不占今日推荐位，走这条路径就拿不到今日奖励，通知里要说清楚。
+                return new ReviewTarget(product, false);
             }
         }
-        for (int id : recommendedIds(daily)) {
+        for (int id : recommended) {
             LoadedProduct product = loadProduct(token, id, run);
             pause.quick();
             if (!reviewedByMe(token, id)) {
-                return new ReviewTarget(product, false);
+                return new ReviewTarget(product, true);
             }
         }
         return null;
     }
 
-    /** 选中的产品，以及它是否来自「顺手用过的」那条路径（决定通知里要不要提示不领奖励）。 */
+    /** 选中的产品，以及它是否来自今日推荐位（false 表示走「顺手用过的」那条路径，今日奖励领不到）。 */
     private static final class ReviewTarget {
         private final LoadedProduct product;
         private final boolean fromQuest;

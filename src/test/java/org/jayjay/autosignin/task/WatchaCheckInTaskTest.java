@@ -52,6 +52,8 @@ public class WatchaCheckInTaskTest {
     private volatile boolean dailyClaimed;
     private volatile boolean dailyReceivable;
     private volatile boolean dailyReceived;
+    /** 和线上一致：任务没接取前站点不给 product_ids，接取后才有。 */
+    private volatile boolean productIdsOnlyAfterReceive;
     private volatile boolean reviewItemClaimed;
     private volatile boolean postingClaimed;
     private volatile boolean thinProducts;
@@ -101,6 +103,7 @@ public class WatchaCheckInTaskTest {
         dailyClaimed = false;
         dailyReceivable = false;
         dailyReceived = false;
+        productIdsOnlyAfterReceive = false;
         reviewItemClaimed = false;
         postingClaimed = false;
         thinProducts = false;
@@ -550,6 +553,80 @@ public class WatchaCheckInTaskTest {
     }
 
     @Test
+    public void publishesReviewAfterReceivingQuestThatHidesRecommendedProducts() {
+        // 线上实况：任务待接取时 product_ids 为空，接取后才有推荐位。
+        // 旧实现拿接取前的进度判断「评没评过」，把空推荐位误判成「推荐产品都已评过」。
+        dailyReceivable = true;
+        productIdsOnlyAfterReceive = true;
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("接取任务要发生在判猹评之前", 1, receiveRequests.get());
+        assertEquals("接取后拿到推荐位，应当真的发一条猹评", 1, reviewPosts.get());
+        assertFalse("不该再报「都已评过」", task.getMessageBlocks().toString().contains("推荐产品都已评过"));
+    }
+
+    @Test
+    public void tellsMissingRecommendationApartFromAllReviewed() {
+        // 没有推荐位时说清是「今天没有推荐」，不能和「都评过」共用一句，否则分不清原因。
+        productIds = new int[0];
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        String message = task.getMessageBlocks().toString();
+        assertTrue("要说明是当天没有推荐产品：" + message,
+                message.contains("今日猹评：今天没有推荐产品"));
+        assertFalse(message.contains("推荐产品都已评过"));
+        assertEquals(0, reviewRequests.get());
+    }
+
+    @Test
+    public void warnsAboutQuestRewardOnlyWhenTargetIsOffQuest() throws Exception {
+        // fromQuest 曾经是反的：走普通产品时说「不是推荐位」，走推荐位时反而不说。
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_REPLY_RATE", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask fromQuest = questTask(environment);
+        fromQuest.run();
+        assertEquals(1, reviewPosts.get());
+        assertFalse("选的是推荐位产品，不该提示拿不到今日奖励",
+                fromQuest.getMessageBlocks().toString().contains("目标不是当日推荐位"));
+
+        Map<String, String> offQuestEnvironment = new HashMap<String, String>(environment);
+        offQuestEnvironment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "1");
+        // 换成另一份状态目录，避免台账/会话互相影响
+        offQuestEnvironment.put("WATCHA_STATE_DIR",
+                java.nio.file.Files.createTempDirectory("watcha-off-quest").toString());
+        // 上一轮已经发过一条，重新置位后才是「今天还没评」的初始状态
+        product7Reviewed = false;
+        myReviewExists = false;
+        WatchaCheckInTask offQuest = questTask(offQuestEnvironment);
+        offQuest.run();
+        assertTrue("走的不是推荐位，必须提示今日奖励不领",
+                offQuest.getMessageBlocks().toString().contains("目标不是当日推荐位"));
+    }
+
+    @Test
     public void skipsWritingWhenTodayAndThisWeekAreDone() {
         product7Reviewed = true;
         dailyClaimed = true;
@@ -839,6 +916,7 @@ public class WatchaCheckInTaskTest {
         questServerEnabled = true;
         server.createContext("/api/v2/quests/", this::handleQuest);
         server.createContext("/api/v2/products/", this::handleProduct);
+        server.createContext("/api/v2/products", this::handleProductList);
         server.createContext("/api/v2/discuss/posts", this::handleDiscuss);
         server.createContext("/v1/chat/completions", this::handleAi);
         server.createContext("/v1/responses", exchange -> {
@@ -970,6 +1048,22 @@ public class WatchaCheckInTaskTest {
         json(exchange, 200, questPayload());
         weeklyPostCount += pendingPosts;
         pendingPosts = 0;
+    }
+
+    /** 产品列表，给「顺手用过的」那条路径挑目标用。 */
+    private void handleProductList(HttpExchange exchange) throws IOException {
+        readBody(exchange);
+        JSONArray items = new JSONArray();
+        for (int id : new int[]{8, 9}) {
+            items.add(JSONUtil.createObj()
+                    .set("id", id)
+                    .set("name", id == 8 ? "时者" : "旁通")
+                    .set("website_url", baseUrl + "/site"));
+        }
+        json(exchange, 200, JSONUtil.createObj()
+                .set("statusCode", 200)
+                .set("data", JSONUtil.createObj().set("items", items))
+                .toString());
     }
 
     private void handleProduct(HttpExchange exchange) throws IOException {
@@ -1161,8 +1255,10 @@ public class WatchaCheckInTaskTest {
             status = "completed";
         }
         JSONArray ids = new JSONArray();
-        for (int id : productIds) {
-            ids.add(id);
+        if (!productIdsOnlyAfterReceive || dailyReceived) {
+            for (int id : productIds) {
+                ids.add(id);
+            }
         }
         return JSONUtil.createObj()
                 .set("quest_id", 19)
