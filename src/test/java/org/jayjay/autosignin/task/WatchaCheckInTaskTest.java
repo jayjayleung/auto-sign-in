@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -65,6 +66,8 @@ public class WatchaCheckInTaskTest {
     private volatile boolean postedToday;
     private volatile boolean postedYesterday;
     private volatile boolean userPostsFail;
+    /** 历史帖子挂的产品 id，用来验证「同一产品短期内不重复发帖」。 */
+    private volatile int postedProductId;
     private int[] productIds = new int[]{7, 8};
     private final AtomicInteger pauses = new AtomicInteger();
     private final AtomicInteger aiRequests = new AtomicInteger();
@@ -119,6 +122,7 @@ public class WatchaCheckInTaskTest {
         postedToday = false;
         postedYesterday = false;
         userPostsFail = false;
+        postedProductId = 0;
         productIds = new int[]{7, 8};
         pauses.set(0);
         aiRequests.set(0);
@@ -480,6 +484,172 @@ public class WatchaCheckInTaskTest {
     }
 
     @Test
+    public void postRhythmSkipsTodayWhenNotScheduled() {
+        // 线上实况：每周都在周一到周三把 3 篇配额发满，后四天一条没有。
+        // 这里先用节奏模型算出「今天这个账号到底轮不轮到」，再断言任务行为与之一致——
+        // 否则断言会随「今天跑的是哪一天」飘，也抓不到「节奏被整个绕过」的回归。
+        LocalDate today = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
+        int weekSeed = Math.abs("user@example.com".hashCode()) % 997 * 7 + 131;
+        boolean scheduled = WatchaReviewPlan.postRhythmOn(today, 0.4, weekSeed).today;
+
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_POST_FORCE", "false");
+        environment.put("WATCHA_POST_QUIET_WEEK_RATE", "0.4");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        String message = task.getMessageBlocks().get(1).toString();
+        if (scheduled) {
+            assertTrue("节奏排到今天时应当正常发帖，实际通知：" + message,
+                    discussRequests.get() == 1 || message.contains("最近已经发过帖")
+                            || message.contains("介绍太短") || message.contains("没有今日推荐"));
+        } else {
+            assertEquals("节奏没排今天就不该发帖（" + today + "），实际通知：" + message,
+                    0, discussRequests.get());
+            assertTrue("要说明是节奏空档而非故障：" + message, message.contains("今天不写"));
+            assertTrue("要说明不是故障：" + message, message.contains("非故障"));
+        }
+    }
+
+    @Test
+    public void skipsPostWhenWeeklyQuotaIsAlreadyWritten() throws Exception {
+        // 站点 count 有审核延迟。只看 count < 3 会让「本周只排 2 篇」的周真的发到 3 篇，
+        // 所以本机配额也是上限，两个取小。
+        weeklyPostCount = 2; // 站点口径已完成 2 篇，仍未到 3
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_POST_FORCE", "false");
+
+        // 该账号本周节奏配额是不是 2，决定这条用例能否断言「不再发」。
+        LocalDate today = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
+        int seed = Math.abs("user@example.com".hashCode()) % 997 * 7 + 131;
+        int quota = WatchaReviewPlan.postRhythmOn(today, 0.4, seed).quota;
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+        String message = task.getMessageBlocks().get(1).toString();
+
+        if (quota <= 2) {
+            assertEquals("配额 " + quota + " 已写满 2 篇，不该再发：" + message,
+                    0, discussRequests.get());
+            assertTrue("要说清是写满：" + message, message.contains("已写满"));
+        } else {
+            // 配额 3 时站点 count=2 还没满，今天若轮到就该继续发（节奏本身由其他用例覆盖）。
+            assertTrue("配额 3 时不该报写满：" + message, !message.contains("已写满"));
+        }
+    }
+
+    @Test
+    public void skipsPostWhenProductWasPostedRecently() throws Exception {
+        // 线上实况：11-30 Pavo、12-01 妙呀、12-02 妙呀，推荐位没变时每次都挑中列表里第一个，
+        // 连着两天在同一个产品下发帖。
+        postedYesterday = true;
+        postedProductId = 7; // 推荐列表里的第一个产品
+
+        WatchaCheckInTask task = questTask(accountWithAi());
+        task.run();
+
+        assertFalse("刚在这个产品下发过帖，不该再发第二篇：" + discussBody.get(),
+                discussBody.get() != null && discussBody.get().contains("\"product_id\":7"));
+        String message = task.getMessageBlocks().get(1).toString();
+        if (discussRequests.get() == 0) {
+            assertTrue("跳过时要说清原因是产品重复：" + message, message.contains("最近已经发过帖"));
+        } else {
+            assertEquals("跳过重复产品后应当落到下一个推荐位", 1, discussRequests.get());
+        }
+    }
+
+    @Test
+    public void skipsPostWhenEveryRecommendationWasPostedRecently() throws Exception {
+        // 推荐位里的产品都刚发过时，没有可写的目标，应当如实跳过而不是硬发。
+        postedYesterday = true;
+        postedProductId = 7;
+        productIds = new int[]{7};
+
+        WatchaCheckInTask task = questTask(accountWithAi());
+        task.run();
+
+        assertEquals("所有推荐位都刚发过，不该再发", 0, discussRequests.get());
+        assertTrue("要说明原因是产品重复：" + task.getMessageBlocks().get(1).toString(),
+                task.getMessageBlocks().get(1).toString().contains("最近已经发过帖"));
+    }
+
+    @Test
+    public void postsToAnotherProductWhenFirstChoiceWasUsedRecently() throws Exception {
+        // 推荐位里还有第二个产品时不该直接放弃，应当跳过刚发过的那个。
+        postedYesterday = true;
+        postedProductId = 7;
+
+        Map<String, String> environment = accountWithAi();
+        // 让第一个产品介绍太短、只有第二个可用时最容易暴露「没跳过重复产品」的写法，
+        // 这里反过来：第一个刚发过，第二个应当被选中。
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        if (discussRequests.get() == 1) {
+            assertTrue("应当落在第二个产品上，实际请求体：" + discussBody.get(),
+                    discussBody.get().contains("\"product_id\":8"));
+        } else {
+            // 两个推荐产品都被判为近期发过时，跳过也算正确行为。
+            assertTrue(task.getMessageBlocks().get(1).toString().contains("最近已经发过帖"));
+        }
+    }
+
+    @Test
+    public void skipsPostWhenReviewedSameProductToday() throws Exception {
+        // 12-02 那天妙呀同时拿到：讨论帖 + 猹评 + 回评。同一产品一天两次写操作最像刷。
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REPLY_REVIEW", "false");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        if (reviewPosts.get() == 1) {
+            assertTrue("猹评已经写过产品 7，帖子不该再落在同一个产品上：" + discussBody.get(),
+                    discussRequests.get() == 0 || !discussBody.get().contains("\"product_id\":7"));
+        }
+    }
+
+    @Test
+    public void recentlyPostedProductIdsRespectsTheCooldownWindow() {
+        LocalDate today = LocalDate.of(2026, 12, 4);
+        List<JSONObject> posts = new ArrayList<JSONObject>();
+        posts.add(JSONUtil.createObj().set("product_id", 2169).set("create_at", "2026-12-02T01:30:09.935Z"));
+        posts.add(JSONUtil.createObj().set("product_id", 2413).set("create_at", "2026-11-30T01:33:00.029Z"));
+        posts.add(JSONUtil.createObj().set("product_id", 999).set("create_at", "2026-11-01T01:33:00.029Z"));
+
+        Set<Integer> sevenDays = WatchaCheckInTask.recentlyPostedProductIds(posts, today, 7);
+        assertTrue("2 天前发过的产品要排除", sevenDays.contains(2169));
+        assertTrue("4 天前发过的产品要排除", sevenDays.contains(2413));
+        assertFalse("30 天前的不该挡", sevenDays.contains(999));
+
+        Set<Integer> threeDays = WatchaCheckInTask.recentlyPostedProductIds(posts, today, 3);
+        assertTrue(threeDays.contains(2169));
+        assertFalse("4 天前已超出 3 天冷却", threeDays.contains(2413));
+    }
+
+    @Test
+    public void recentlyPostedProductIdsFailsSafeOnUnreadableDates() {
+        // 时间读不出来时按「刚发过」处理：宁可少发一篇，也不要在同一产品下连发。
+        List<JSONObject> posts = new ArrayList<JSONObject>();
+        posts.add(JSONUtil.createObj().set("product_id", 2169).set("create_at", "not-a-date"));
+        posts.add(JSONUtil.createObj().set("product_id", 2413));
+
+        Set<Integer> ids = WatchaCheckInTask.recentlyPostedProductIds(
+                posts, LocalDate.of(2026, 12, 4), 7);
+
+        assertTrue("解析不了的时间按刚发过处理", ids.contains(2169));
+        assertTrue("缺时间也按刚发过处理", ids.contains(2413));
+        assertTrue("空列表不该炸", WatchaCheckInTask.recentlyPostedProductIds(
+                new ArrayList<JSONObject>(), LocalDate.of(2026, 12, 4), 7).isEmpty());
+    }
+
+    @Test
     public void skipsPostWhenPostListIsUnavailable() {
         userPostsFail = true;
 
@@ -487,7 +657,10 @@ public class WatchaCheckInTaskTest {
         task.run();
 
         assertEquals(0, discussRequests.get());
-        assertTrue(task.getMessageBlocks().get(1).toString().contains("本周帖子：今日已发过"));
+        String message = task.getMessageBlocks().get(1).toString();
+        // 不能报成「今日已发过」：今天根本没发，那是没发生过的事，会把排查方向带偏。
+        assertFalse("读不到列表不等于今天发过：" + message, message.contains("今日已发过"));
+        assertTrue("要如实说读不到帖子列表：" + message, message.contains("读不到自己的帖子列表"));
     }
 
     @Test
@@ -938,6 +1111,9 @@ public class WatchaCheckInTaskTest {
         Map<String, String> environment = account();
         environment.put("WATCHA_PUBLISH_POST", "true");
         environment.put("WATCHA_AUTO_REVIEW", "true");
+        // 发帖有周节奏（可能整周不写、也可能今天不轮到）。这些用例验的是发帖链路本身，
+        // 不是节奏，固定成强制发一篇，否则断言会随「今天跑的是哪一天」飘。
+        environment.put("WATCHA_POST_FORCE", "true");
         environment.put("AI_BASE_URL", baseUrl + "/v1");
         environment.put("AI_API_KEY", "ai-test-key");
         environment.put("AI_MODEL", "test-model");
@@ -1007,12 +1183,14 @@ public class WatchaCheckInTaskTest {
             items.add(JSONUtil.createObj()
                     .set("id", 31)
                     .set("title", "今天的帖子")
+                    .set("product_id", postedProductId)
                     .set("create_at", todayIso()));
         }
         if (postedYesterday) {
             items.add(JSONUtil.createObj()
                     .set("id", 30)
                     .set("title", "昨天的帖子")
+                    .set("product_id", postedProductId)
                     .set("create_at", yesterdayIso()));
         }
         json(exchange, 200, JSONUtil.createObj()

@@ -189,6 +189,101 @@ public class WatchaReviewPlanTest {
         }
     }
 
+    // ==================== 发帖节奏 ====================
+
+    @Test
+    public void postRhythmNeverExceedsTheWeeklyQuota() {
+        // 站点周任务允许 3 篇，节奏模型只能在 0-3 之间排，不能排出第 4 篇。
+        java.time.LocalDate start = java.time.LocalDate.of(2026, 1, 5);
+        for (int seed = 0; seed < 40; seed++) {
+            for (int week = 0; week < 30; week++) {
+                java.time.LocalDate monday = start.plusDays(week * 7L);
+                int quota = WatchaReviewPlan.postRhythmOn(monday, 0.4, seed).quota;
+                int picked = 0;
+                for (int day = 0; day < 7; day++) {
+                    if (WatchaReviewPlan.postRhythmOn(monday.plusDays(day), 0.4, seed).today) {
+                        picked++;
+                    }
+                }
+                assertTrue("配额应在 0-3 之间，实际 " + quota, quota >= 0 && quota <= 3);
+                assertEquals("一周内被选中的天数必须等于配额（seed " + seed + " 第 " + week + " 周）",
+                        quota, picked);
+            }
+        }
+    }
+
+    @Test
+    public void postRhythmSpreadsAcrossTheWeekInsteadOfFrontLoading() {
+        // 老逻辑「配额没满就每天发」的结果是周一到周三各一篇、后四天没有，
+        // 线上实测 11-17(二) 11-18(三) 11-23(一) 11-24(二) 11-25(三) 11-30(一) 12-01(二) 12-02(三) 就是这个形状。
+        int[] byWeekday = new int[8];
+        int total = 0;
+        java.time.LocalDate start = java.time.LocalDate.of(2026, 1, 5);
+        for (int week = 0; week < 260; week++) {
+            for (int day = 0; day < 7; day++) {
+                java.time.LocalDate date = start.plusDays(week * 7L + day);
+                if (WatchaReviewPlan.postRhythmOn(date, 0.4, 6879).today) {
+                    byWeekday[date.getDayOfWeek().getValue()]++;
+                    total++;
+                }
+            }
+        }
+        assertTrue("样本太少，检查不到分布", total > 200);
+        for (int weekday = 1; weekday <= 7; weekday++) {
+            double share = byWeekday[weekday] / (double) total;
+            assertTrue("星期 " + weekday + " 只占 " + String.format("%.1f%%", share * 100)
+                            + "，说明帖子仍挤在每周前几天",
+                    share > 0.08 && share < 0.23);
+        }
+    }
+
+    @Test
+    public void postRhythmIncludesQuietWeeks() {
+        // 真人不会每周稳定三篇：要允许整周不写。
+        int emptyWeeks = 0;
+        int fullWeeks = 0;
+        int weeks = 0;
+        java.time.LocalDate start = java.time.LocalDate.of(2026, 1, 5);
+        for (int week = 0; week < 200; week++) {
+            int quota = WatchaReviewPlan.postRhythmOn(start.plusDays(week * 7L), 0.4, 6879).quota;
+            if (quota == 0) {
+                emptyWeeks++;
+            }
+            if (quota == 3) {
+                fullWeeks++;
+            }
+            weeks++;
+        }
+        assertTrue("应当有整周不写的情况，实际 " + emptyWeeks + "/" + weeks, emptyWeeks > weeks / 20);
+        assertTrue("也要有写满 3 篇的周，实际 " + fullWeeks + "/" + weeks, fullWeeks > weeks / 10);
+    }
+
+    @Test
+    public void postRhythmIsStableForTheSameWeek() {
+        // 同一周内每天都问一次，必须得到同一个配额，否则重跑会一会儿发一会儿不发。
+        java.time.LocalDate monday = java.time.LocalDate.of(2026, 12, 7);
+        int quota = WatchaReviewPlan.postRhythmOn(monday, 0.4, 6879).quota;
+        for (int day = 0; day < 7; day++) {
+            assertEquals("同周配额必须稳定", quota,
+                    WatchaReviewPlan.postRhythmOn(monday.plusDays(day), 0.4, 6879).quota);
+        }
+    }
+
+    @Test
+    public void postRhythmUsesNaturalWeekNotEpochBlocks() {
+        // rhythmOn 按 epochDay/7 切块（1970-01-01 是周四，块边界是周四到周三），
+        // 帖子的配额按自然周（周一到周日）算，跨周日不能换配额。
+        java.time.LocalDate sunday = java.time.LocalDate.of(2026, 12, 13);
+        assertEquals("周日属于本周，配额应与周一一致",
+                WatchaReviewPlan.postRhythmOn(sunday.minusDays(6), 0.4, 6879).quota,
+                WatchaReviewPlan.postRhythmOn(sunday, 0.4, 6879).quota);
+        assertFalse("下周一必须重新抽（配额或选中日不同即视为新一周）",
+                WatchaReviewPlan.postRhythmOn(sunday, 0.4, 6879).quota
+                        == WatchaReviewPlan.postRhythmOn(sunday.plusDays(1), 0.4, 6879).quota
+                        && WatchaReviewPlan.postRhythmOn(sunday, 0.4, 6879).today
+                        == WatchaReviewPlan.postRhythmOn(sunday.plusDays(1), 0.4, 6879).today);
+    }
+
     @Test
     public void restDayExplainsWhyAndNamesTheNextActiveDay() {
         // 线上实况（2026-11-30，账号 15913213996）：本周是静默周，只排了 1 个活跃日。

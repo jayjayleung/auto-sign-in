@@ -94,6 +94,15 @@ public class WatchaCheckInTask extends CheckInTask {
     private static final String FORCE_KEY = "WATCHA_REVIEW_FORCE";
     /** 回评前的随机等待上限（分钟）。 */
     private static final String REPLY_DELAY_KEY = "WATCHA_REPLY_DELAY_MINUTES";
+    /**
+     * 帖子「本周不写」的概率。周任务允许 3 篇，但真人是挑几天写、而不是周一开工就三天发满。
+     * 静默周排 0-1 篇，活跃周排 2-3 篇，且摊在周内任意几天而不是总在最前面。
+     */
+    private static final String POST_QUIET_WEEK_KEY = "WATCHA_POST_QUIET_WEEK_RATE";
+    /** 帖子复评冷却窗口：同一个产品这么多天内不再发第二篇。 */
+    private static final String POST_REPEAT_DAYS_KEY = "WATCHA_POST_REPEAT_DAYS";
+    /** 忽略帖子节奏强制写一篇，调试和集成测试用。 */
+    private static final String POST_FORCE_KEY = "WATCHA_POST_FORCE";
     /** 猹评开关。站点规范禁止猹评通篇 AI 生成，所以这里只做「列推荐清单」的提醒，不自动提交。 */
     private static final String AUTO_REVIEW_KEY = "WATCHA_AUTO_REVIEW";
     /** 旧键，等价于 WATCHA_AUTO_REVIEW。 */
@@ -1391,13 +1400,66 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("本周帖子：已完成 " + WEEKLY_TIERS + "/" + WEEKLY_TIERS);
             return;
         }
-        if (postedToday(token)) {
-            run.block.addLine("本周帖子：今日已发过（本周 " + count + "/" + WEEKLY_TIERS + "）");
+        LocalDate today = LocalDate.now(Clock.SHANGHAI);
+        // 节奏必须排在挑产品之前：以前「没到 3/3 就每天发一篇」，每周前三天就把配额打满，
+        // 周一到周三各一篇、后四天没有，比任何文案特征都更像脚本。
+        boolean forced = optionEnabled(POST_FORCE_KEY, run.block);
+        WatchaReviewPlan.PostRhythm rhythm = WatchaReviewPlan.postRhythmOn(today,
+                postQuietWeekRate(), postWeekSeed());
+        // 节奏抽到的配额是本机认为「这周该发几篇」。站点 count 有审核延迟，
+        // 只看 count < 3 会让配额 2 的周也发到 3 篇，所以两个上限取小。
+        int budget = forced ? WEEKLY_TIERS : Math.min(WEEKLY_TIERS, rhythm.quota);
+        if (!forced && count >= budget) {
+            run.block.addLine("本周帖子：已写满（" + count + "/" + budget + "，节奏只排了 "
+                    + rhythm.quota + " 篇）");
             return;
+        }
+        if (!forced && !rhythm.today) {
+            run.block.addLine("本周帖子：今天不写（" + rhythm.describe() + "，非故障，已完成 "
+                    + count + "/" + WEEKLY_TIERS + "）");
+            System.out.println("[观猹] 今日发帖跳过（节奏模型：" + rhythm.describe() + "）");
+            return;
+        }
+        List<JSONObject> posts;
+        try {
+            posts = loadRecentPosts(token);
+        } catch (RuntimeException e) {
+            // 读不到自己的帖子就没法判断今天发没发过、发到过哪个产品；宁可少发也不重复。
+            // 但不能说成「今日已发过」——那是没发生过的事，会把排查方向带偏。
+            System.out.println("[观猹] 无法确认今日是否已发帖：" + safeMessage(e.getMessage()));
+            run.block.addLine("本周帖子：已跳过");
+            run.block.addLine("原因：", "读不到自己的帖子列表，无法确认今天是否已发过");
+            return;
+        }
+        if (posts == null) {
+            run.block.addLine("本周帖子：已跳过");
+            run.block.addLine("原因：", "读不到自己的帖子列表，无法确认今天是否已发过");
+            return;
+        }
+        for (JSONObject post : posts) {
+            String createdAt = post == null ? null : post.getStr("create_at");
+            if (createdAt != null && sameDayShanghai(createdAt, today)) {
+                System.out.println("[观猹] 今日已发过帖子：" + sanitize(StrUtil.nullToEmpty(post.getStr("title"))));
+                run.block.addLine("本周帖子：今日已发过（本周 " + count + "/" + WEEKLY_TIERS + "）");
+                return;
+            }
+        }
+        // 同一产品短期内不重复发帖：11-30 Pavo、12-01 妙呀、12-02 妙呀 那次就是推荐位没变、
+        // 每次都挑中列表里第一个，连着两天在同一个产品下发帖。
+        Set<Integer> recent = recentlyPostedProductIds(posts, today, postRepeatDays());
+        if (run.reviewedProductId > 0) {
+            // 今天刚在这个产品下写过猹评，再发一篇帖就是同一产品一天两次。
+            recent.add(run.reviewedProductId);
         }
         Set<Integer> ids = recommendedIds(items.getJSONObject("daily.product_review"));
         LoadedProduct target = null;
+        boolean skippedForRepeat = false;
         for (int id : ids) {
+            // 先在本地判重再发请求：刚发过的产品没必要为它多打一次接口。
+            if (recent.contains(id)) {
+                skippedForRepeat = true;
+                continue;
+            }
             LoadedProduct product = loadProduct(token, id, run);
             if (WatchaAiCopywriter.findAnchors(product.description).size() >= 2) {
                 target = product;
@@ -1406,7 +1468,8 @@ public class WatchaCheckInTask extends CheckInTask {
         }
         if (target == null) {
             run.block.addLine("本周帖子：已跳过");
-            run.block.addLine("原因：", ids.isEmpty() ? "没有今日推荐" : "推荐产品介绍太短");
+            run.block.addLine("原因：", ids.isEmpty() ? "没有今日推荐"
+                    : skippedForRepeat ? "今日推荐产品最近已经发过帖" : "推荐产品介绍太短");
             return;
         }
         pause.betweenActions();
@@ -1432,36 +1495,84 @@ public class WatchaCheckInTask extends CheckInTask {
     }
 
     /**
-     * 读取本人已发布的帖子，判断今天（上海时区）是否已经发过。读不到时返回 true，宁可少发也不重复。
+     * 读取本人已发布的帖子列表。读不到时抛异常，由调用方决定是否保守放弃，
+     * 不在这里返回 true/false 猜——「读不到」和「今天没发过」是两件事。
      */
-    private boolean postedToday(String token) {
-        try {
-            String userId = loadUserId(token);
-            if (StrUtil.isBlank(userId)) {
-                System.out.println("[观猹] 未取到用户 ID，跳过当日重复检查");
-                return false;
-            }
-            JSONObject data = requestData(authorized(HttpRequest.get(
-                    baseUrl + "/api/v2/users/" + encode(userId) + "/posts?limit=20"), token)
-                    .execute(), "读取我的帖子");
-            JSONArray posts = data.getJSONArray("items");
-            if (posts == null) {
-                return false;
-            }
-            LocalDate today = LocalDate.now(Clock.SHANGHAI);
-            for (int index = 0; index < posts.size(); index++) {
-                JSONObject post = posts.getJSONObject(index);
-                String createdAt = post == null ? null : post.getStr("create_at");
-                if (createdAt != null && sameDayShanghai(createdAt, today)) {
-                    System.out.println("[观猹] 今日已发过帖子：" + sanitize(StrUtil.nullToEmpty(post.getStr("title"))));
-                    return true;
-                }
-            }
-            return false;
-        } catch (RuntimeException e) {
-            System.out.println("[观猹] 无法确认今日是否已发帖：" + safeMessage(e.getMessage()));
-            return true;
+    private List<JSONObject> loadRecentPosts(String token) {
+        String userId = loadUserId(token);
+        if (StrUtil.isBlank(userId)) {
+            return null;
         }
+        JSONObject data = requestData(authorized(HttpRequest.get(
+                baseUrl + "/api/v2/users/" + encode(userId) + "/posts?limit=20"), token)
+                .execute(), "读取我的帖子");
+        JSONArray posts = data.getJSONArray("items");
+        if (posts == null) {
+            return new ArrayList<JSONObject>();
+        }
+        List<JSONObject> items = new ArrayList<JSONObject>();
+        for (int index = 0; index < posts.size(); index++) {
+            JSONObject post = posts.getJSONObject(index);
+            if (post != null) {
+                items.add(post);
+            }
+        }
+        return items;
+    }
+
+    /**
+     * 最近 {@code days} 天内已经发过帖的产品 id。
+     * <p>
+     * 站点的帖子列表带 {@code product_id}，据此排除掉刚写过的产品。
+     * 时间读不出来时按「刚发过」处理：宁可少发一篇，也不要在同一个产品下连发两条。
+     */
+    static Set<Integer> recentlyPostedProductIds(List<JSONObject> posts, LocalDate today, int days) {
+        Set<Integer> ids = new HashSet<Integer>();
+        if (posts == null || today == null || days <= 0) {
+            return ids;
+        }
+        LocalDate limit = today.minusDays(days);
+        for (JSONObject post : posts) {
+            if (post == null) {
+                continue;
+            }
+            int productId = numberValue(post, "product_id");
+            if (productId <= 0) {
+                continue;
+            }
+            String createdAt = post.getStr("create_at");
+            if (StrUtil.isBlank(createdAt)) {
+                ids.add(productId);
+                continue;
+            }
+            try {
+                LocalDate posted = Instant.parse(createdAt.trim()).atZone(Clock.SHANGHAI).toLocalDate();
+                if (!posted.isBefore(limit)) {
+                    ids.add(productId);
+                }
+            } catch (DateTimeParseException e) {
+                ids.add(productId);
+            }
+        }
+        return ids;
+    }
+
+    /** 帖子「本周不写」的概率。 */
+    private double postQuietWeekRate() {
+        return doubleOption(POST_QUIET_WEEK_KEY, 0.4);
+    }
+
+    /** 帖子重复冷却天数。 */
+    private int postRepeatDays() {
+        return Math.max(0, intOption(POST_REPEAT_DAYS_KEY, 7));
+    }
+
+    /**
+     * 帖子有自己的节奏种子：和猹评共用同一个偏移会让「写帖子的那周刚好也是写猹评的那周」，
+     * 两个动作叠在一起反而更规律。
+     */
+    private int postWeekSeed() {
+        return accountWeekSeed() * 7 + 131;
     }
 
     private String loadUserId(String token) {

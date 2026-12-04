@@ -1,6 +1,7 @@
 package org.jayjay.autosignin.task;
 
 import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.Random;
 
 /**
@@ -277,6 +278,69 @@ final class WatchaReviewPlan {
                     ? (activeDays <= 0 ? "本周静默周，不安排猹评" : "本周静默周，只排了 " + activeDays + " 个活跃日")
                     : "本周活跃周，排了 " + activeDays + " 个活跃日";
             // 只在今天不是活跃日时补这句：活跃日说「今天不在其中」会自相矛盾。
+            return today ? week : week + "，今天不在其中";
+        }
+    }
+
+    /**
+     * 发帖节奏：这一周写几篇、写在哪几天。
+     * <p>
+     * 不能直接复用 {@link #rhythmOn} 的两个原因：
+     * 一是它只回答「今天发不发」，活跃周排 5-6 天、配合每周 3 篇的配额，结果仍然是
+     * 周一开工连着发三天把配额打满；二是它按 epochDay/7 切块，块边界是周四到周三，
+     * 和站点的「自然周」对不上。这里按自然周（周一到周日）先抽篇数，再把它们摊开。
+     *
+     * @param quietWeekRate 整周只写 0-1 篇的概率
+     * @return 这一周排了几篇、今天要不要写
+     */
+    static PostRhythm postRhythmOn(LocalDate day, double quietWeekRate, int weekSeed) {
+        if (day == null) {
+            return new PostRhythm(0, false);
+        }
+        // 以周一为基准的自然周
+        long monday = day.toEpochDay() - (day.getDayOfWeek().getValue() - 1);
+        Random random = new Random(mix(Math.floorDiv(monday, 7) * 1000003L + weekSeed * 7919L + 17));
+        boolean quiet = random.nextDouble() < clamp(quietWeekRate);
+        int quota = quiet ? random.nextInt(2) : 2 + random.nextInt(2);
+        // 抽具体的星期：静默周只有 0-1 篇，摊开没有意义；活跃周尽量别挤在一起。
+        int[] order = {1, 2, 3, 4, 5, 6, 7};
+        for (int index = order.length - 1; index > 0; index--) {
+            int swap = random.nextInt(index + 1);
+            int value = order[index];
+            order[index] = order[swap];
+            order[swap] = value;
+        }
+        int[] picked = new int[quota];
+        for (int index = 0; index < quota && index < order.length; index++) {
+            picked[index] = order[index];
+        }
+        Arrays.sort(picked);
+        int todayOfWeek = day.getDayOfWeek().getValue();
+        boolean today = false;
+        for (int value : picked) {
+            if (value == todayOfWeek) {
+                today = true;
+                break;
+            }
+        }
+        return new PostRhythm(quota, today);
+    }
+
+    /** 一周的发帖安排：排了几篇、今天在不在其中。 */
+    static final class PostRhythm {
+        /** 本周计划写几篇（0-3）。 */
+        final int quota;
+        /** 今天是否轮到写。 */
+        final boolean today;
+
+        PostRhythm(int quota, boolean today) {
+            this.quota = quota;
+            this.today = today;
+        }
+
+        /** 例如「本周排了 2 篇，今天不在其中」。 */
+        String describe() {
+            String week = quota <= 0 ? "本周不排帖子" : "本周排了 " + quota + " 篇帖子";
             return today ? week : week + "，今天不在其中";
         }
     }
