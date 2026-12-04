@@ -623,6 +623,9 @@ public class WatchaCheckInTaskTest {
         environment.put("WATCHA_AUTO_REVIEW", "false");
         environment.put("WATCHA_PUBLISH_REVIEW", "true");
         environment.put("WATCHA_REVIEW_FORCE", "true");
+        // 「不走推荐位」是按日期抽的概率，抽中就先去挑普通产品，这条用例就测不到「没有推荐位」了。
+        // 固定成 0 才能让断言只依赖被测逻辑，而不是取决于今天跑的是哪天。
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
 
         WatchaCheckInTask task = questTask(environment);
         task.run();

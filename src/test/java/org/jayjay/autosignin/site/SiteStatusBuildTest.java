@@ -2,6 +2,7 @@ package org.jayjay.autosignin.site;
 
 import org.jayjay.autosignin.entity.SiteResult;
 import org.jayjay.autosignin.state.SiteStatus;
+import org.jayjay.autosignin.util.Clock;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -9,9 +10,11 @@ import org.junit.rules.TemporaryFolder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -148,6 +151,51 @@ public class SiteStatusBuildTest {
 
         assertEquals("台账坏了不能显示成无违规", SiteStatus.Level.BAD, status.level());
         assertTrue(status.problems().toString().contains("台账读不出来"));
+    }
+
+    @Test
+    public void 停写期满后看板不再显示已停写() throws Exception {
+        // 任务侧到期会自动清零恢复；看板若仍只看 strikes，页面会一直红着，和实际发布行为不一致。
+        Path dir = prepare();
+        String eightDaysAgo = LocalDate.now(Clock.SHANGHAI).minusDays(8).toString();
+        Files.write(dir.resolve("watcha-review-ledger.json"),
+                ("{\"strikes\":2,\"paused_since\":\"" + eightDaysAgo + "\",\"published\":[]}")
+                        .getBytes(StandardCharsets.UTF_8));
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.OK);
+
+        assertFalse("停写已满 7 天，不该再报已停写：" + status.problems(),
+                status.problems().toString().contains("猹评已停写"));
+    }
+
+    @Test
+    public void 停写期内的看板给出确定的恢复日期() throws Exception {
+        Path dir = prepare();
+        String threeDaysAgo = LocalDate.now(Clock.SHANGHAI).minusDays(3).toString();
+        String expected = LocalDate.now(Clock.SHANGHAI).plusDays(4).toString();
+        Files.write(dir.resolve("watcha-review-ledger.json"),
+                ("{\"strikes\":2,\"paused_since\":\"" + threeDaysAgo + "\",\"published\":[]}")
+                        .getBytes(StandardCharsets.UTF_8));
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.OK);
+
+        assertEquals(SiteStatus.Level.BAD, status.level());
+        assertTrue("恢复日期要以 paused_since 为准，不能跟着今天漂：" + status.problems(),
+                status.problems().toString().contains(expected));
+    }
+
+    @Test
+    public void 旧台账缺paused_since时不给漂移的日期() {
+        // 升级兼容：旧台账缺字段时不能因为解析不到日期就放开。
+        assertTrue(WatchaStatus.pausedNow(2, null));
+        assertFalse("strikes 不够阈值不算停写", WatchaStatus.pausedNow(1, null));
+        // 但不能编一个「今天+7」的日期：那会每天往后漂，页面上永远还有一周才恢复。
+        assertNull("不知道停写从哪天开始就不要给日期", WatchaStatus.pausedUntil(2, null));
+        assertNull(WatchaStatus.pausedUntil(1, "2026-12-01"));
+        assertEquals("有真实开始日时按它起算",
+                LocalDate.parse("2026-12-01").plusDays(7).toString(),
+                WatchaStatus.pausedUntil(2, "2026-12-01"));
+        assertNull("日期写坏时也不编", WatchaStatus.pausedUntil(2, "not-a-date"));
     }
 
     // ==================== 锁定时长 ====================

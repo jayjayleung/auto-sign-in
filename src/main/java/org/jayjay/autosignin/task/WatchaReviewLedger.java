@@ -5,13 +5,9 @@ import org.jayjay.autosignin.state.StateStore;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import org.jayjay.autosignin.util.Clock;
 
 import java.io.File;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -41,6 +37,19 @@ final class WatchaReviewLedger {
 
     private final List<Entry> published = new ArrayList<Entry>();
     private int strikes;
+    /**
+     * 停写开始的那天（上海时区）。null 表示没在停写期。
+     * <p>
+     * 以前暂停只看 {@code strikes >= STRIKE_LIMIT}，而 strikes 只增不减，
+     * 于是「停写一周」实际是永久停写：通知里那句「停到 X 月 X 日」每天跟着今天往后漂，
+     * 用户照文档等它自动恢复，永远等不到。现在停写从第一次达到阈值那天开始计时。
+     */
+    private LocalDate pausedSince;
+    /**
+     * 上次对账一条都没命中，怀疑是接口异常而不是真被删。
+     * 只用于日志和通知，不参与停写判定。
+     */
+    private boolean suspect;
     /** 台账文件存在但读不出来。此时按停写处理，且不覆盖原文件，等人看过再删。 */
     private boolean unreadable;
 
@@ -52,6 +61,7 @@ final class WatchaReviewLedger {
         try {
             JSONObject json = JSONUtil.parseObj(StateStore.readText(file.toPath()));
             ledger.strikes = json.getInt("strikes", 0);
+            ledger.pausedSince = parseDate(json.getStr("paused_since"));
             JSONArray array = json.getJSONArray("published");
             if (array != null) {
                 for (int index = 0; index < array.size(); index++) {
@@ -63,10 +73,19 @@ final class WatchaReviewLedger {
                             StrUtil.nullToEmpty(item.getStr("created_at")), item.getBool("gone", false)));
                 }
             }
+            // 老台账没有 paused_since：已经够阈值的按「今天刚开始停」处理，
+            // 不写这一行的话，升级后的第一次判断会把过去的停写当成不存在而直接放行。
+            // 必须当场落盘：published 为空时 reconcileLedger 会早 return，兜底值留在内存里
+            // 永远写不进文件，看板每次读到缺字段又按「今天」重算一遍，照样是永久停写。
+            if (ledger.pausedSince == null && ledger.strikes >= STRIKE_LIMIT) {
+                ledger.pausedSince = LocalDate.now(Clock.SHANGHAI);
+                ledger.save(file);
+            }
         } catch (Exception e) {
             // 读不出来就当作已经熔断：按空台账处理等于把违规次数清零，安全阀会悄悄失效。
             ledger.published.clear();
             ledger.strikes = STRIKE_LIMIT;
+            ledger.pausedSince = LocalDate.now(Clock.SHANGHAI);
             ledger.unreadable = true;
             System.out.println("[观猹] 台账读取失败，按停写处理：" + StrUtil.maxLength(e.getMessage(), 100));
         }
@@ -87,6 +106,9 @@ final class WatchaReviewLedger {
                         .set("gone", entry.gone));
             }
             JSONObject json = JSONUtil.createObj().set("strikes", strikes).set("published", array);
+            if (pausedSince != null) {
+                json.set("paused_since", pausedSince.toString());
+            }
             // 走统一入口的原子写：进程在写入途中被终止时，原台账保持完整。
             StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString());
         } catch (Exception e) {
@@ -101,9 +123,38 @@ final class WatchaReviewLedger {
     /**
      * 用「还能查到的猹评 id」核对台账，返回这次新发现的消失条数。
      * 只统计发布超过宽限期的，避免把还在审核的当成被删。
+     * <p>
+     * 有一道合理性检查：如果本次存活集合里<b>一条台账条目都没命中</b>，那更可能是
+     * 对账接口出了问题（改版、字段改名、权限半失效返回 200 空列表），而不是真的全被删了。
+     * 真实场景下不可能所有历史猹评同时消失。这种情况下只标记 {@code suspect} 并告警，
+     * 不计 strikes——否则一次空返回就能把 strikes 直接顶到阈值，误停 7 天且写进文件不会自愈。
+     * 代价是「真的全部被删」要等到下一次对账才拦，晚一天不影响账号安全。
      */
     int reconcile(Set<Long> aliveIds) {
         int lost = 0;
+        int checked = 0;
+        int matched = 0;
+        for (Entry entry : published) {
+            if (entry.gone || entry.id <= 0) {
+                continue;
+            }
+            if (aliveIds.contains(entry.id)) {
+                matched++;
+                continue;
+            }
+            // 只有落在核对窗口内、且过了审核宽限期的条目才有资格被判为消失。
+            if (!olderThanGrace(entry.createdAt) || !withinWindow(entry.createdAt)) {
+                continue;
+            }
+            checked++;
+        }
+        if (checked > 0 && matched == 0) {
+            suspect = true;
+            System.out.println("[观猹] 对账存疑：台账里 " + checked + " 条待核对猹评一条都没查到，"
+                    + "更像是接口异常而不是全被删除；本次不计违规");
+            return 0;
+        }
+        suspect = false;
         for (Entry entry : published) {
             if (entry.gone || aliveIds.contains(entry.id) || !olderThanGrace(entry.createdAt)
                     || !withinWindow(entry.createdAt)) {
@@ -114,13 +165,52 @@ final class WatchaReviewLedger {
         }
         if (lost > 0) {
             strikes += lost;
+            if (pausedSince == null && strikes >= STRIKE_LIMIT) {
+                // 停写从第一次够阈值的那天开始算，之后不再刷新，
+                // 否则每发现一条新的消失都会把结束日期往后推，永远停不下来。
+                pausedSince = LocalDate.now(Clock.SHANGHAI);
+            }
             System.out.println("[观猹] 发现 " + lost + " 条猹评不见了，累计违规 " + strikes + " 次");
         }
         return lost;
     }
 
+    /**
+     * 今天是否处于停写期。只看状态，不改台账——到期清零由 {@link #expireIfDue(LocalDate)} 负责，
+     * 因为它要把结果落盘，必须由调用方在写文件的地方触发。
+     * <p>
+     * 以前这个方法忽略入参、只看 {@code strikes >= STRIKE_LIMIT}，而 strikes 只增不减，
+     * 等于永久停写。
+     */
     boolean paused(LocalDate today) {
-        return strikes >= STRIKE_LIMIT;
+        if (unreadable) {
+            // 台账坏了没法判断停写期是否结束，只能按停写处理，等人删文件。
+            return true;
+        }
+        if (pausedSince == null) {
+            return false;
+        }
+        LocalDate day = today == null ? LocalDate.now(Clock.SHANGHAI) : today;
+        return day.isBefore(until());
+    }
+
+    /**
+     * 停写期满就恢复：把 strikes 和 pausedSince 一起清零。
+     *
+     * @return true 表示本次刚刚恢复（调用方应当落盘并提示）
+     */
+    boolean expireIfDue(LocalDate today) {
+        if (unreadable || pausedSince == null) {
+            return false;
+        }
+        LocalDate day = today == null ? LocalDate.now(Clock.SHANGHAI) : today;
+        if (day.isBefore(until())) {
+            return false;
+        }
+        strikes = 0;
+        pausedSince = null;
+        System.out.println("[观猹] 猹评停写已满 " + PAUSE_DAYS + " 天，恢复发布");
+        return true;
     }
 
     int strikes() {
@@ -131,9 +221,22 @@ final class WatchaReviewLedger {
         return unreadable;
     }
 
-    /** 停写结束日期，给通知用。 */
+    /** 上次对账一条都没命中，怀疑是接口异常（不是真被删）。调用方据此提示人工确认。 */
+    boolean suspect() {
+        return suspect;
+    }
+
+    /** 停写结束日期（那天开始恢复），给通知用；没在停写期或台账不可读时返回 null。 */
     String pausedUntilText(LocalDate today) {
-        return today.plusDays(PAUSE_DAYS).toString();
+        if (unreadable || pausedSince == null) {
+            return null;
+        }
+        return until().toString();
+    }
+
+    /** 停写的最后一天之后那天。以 pausedSince 为基准，不随「今天」漂移。 */
+    private LocalDate until() {
+        return pausedSince.plusDays(PAUSE_DAYS);
     }
 
     int publishedCount() {
@@ -162,6 +265,19 @@ final class WatchaReviewLedger {
             return instant.plusSeconds(GRACE_HOURS * 3600L).isBefore(java.time.Instant.now());
         } catch (Exception e) {
             return true;
+        }
+    }
+
+    /** 解析 paused_since；空值或格式不对返回 null（不因为字段写坏就放开停写，由调用方兜底）。 */
+    private static LocalDate parseDate(String text) {
+        if (StrUtil.isBlank(text)) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(text.trim());
+        } catch (java.time.format.DateTimeParseException e) {
+            System.out.println("[观猹] 台账里的 paused_since 无法解析：" + StrUtil.maxLength(text, 40));
+            return null;
         }
     }
 

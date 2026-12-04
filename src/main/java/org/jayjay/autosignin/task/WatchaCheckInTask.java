@@ -684,8 +684,12 @@ public class WatchaCheckInTask extends CheckInTask {
             return;
         }
         if (ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
+            String until = ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI));
             run.block.addLine("今日猹评：已自动停写（累计 " + ledger.strikes() + " 条不见了）");
-            run.block.addLine("建议：", "人工看一眼账号，确认后清空 state/watcha-review-ledger.json 再恢复");
+            if (until != null) {
+                run.block.addLine("恢复时间：", until, "（从第一次达到阈值起算满 7 天，到期自动恢复）");
+            }
+            run.block.addLine("建议：", "人工看一眼账号；确认没问题可删除 state/watcha-review-ledger.json 立即恢复");
             return;
         }
         Set<Integer> recommended = recommendedIds(daily);
@@ -1128,6 +1132,13 @@ public class WatchaCheckInTask extends CheckInTask {
     // ==================== 台账核对 ====================
 
     private void reconcileLedger(String token, QuestRun run) {
+        // 到期恢复必须排在所有 return 之前：没有台账条目、对账接口失败时也要能解除停写，
+        // 否则「停写 7 天」会变成「等下一次对账成功」，和永久停写没区别。
+        boolean resumed = ledger.expireIfDue(LocalDate.now(Clock.SHANGHAI));
+        if (resumed) {
+            ledger.save(new File(stateDir, LEDGER_FILE));
+            run.block.addLine("猹评停写：", "已满 7 天，从今天起恢复发布");
+        }
         if (ledger.publishedCount() == 0) {
             return;
         }
@@ -1155,11 +1166,17 @@ public class WatchaCheckInTask extends CheckInTask {
         }
         int lost = ledger.reconcile(alive);
         ledger.save(new File(stateDir, LEDGER_FILE));
+        if (ledger.suspect()) {
+            // 不计违规，但要让人知道对账没成功——否则安全阀静默失效，看不出异常。
+            run.block.addLine("猹评对账：可疑（台账里的猹评一条都没查到，更可能是接口异常，本次不计违规）");
+            run.block.addLine("建议：", "确认站点上猹评是否还在；连续出现可先关掉 WATCHA_PUBLISH_REVIEW");
+        }
         if (lost > 0) {
             run.block.addLine("猹评对账：", String.valueOf(lost), " 条不见了（累计 ", String.valueOf(ledger.strikes()), " 次）");
         }
         if (ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
-            run.block.addLine("已自动停写猹评，停到 ", ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI)));
+            String until = ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI));
+            run.block.addLine("已自动停写猹评", until == null ? "" : "，预计 " + until + " 恢复");
         }
     }
 

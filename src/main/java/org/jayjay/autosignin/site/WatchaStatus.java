@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -29,11 +30,52 @@ final class WatchaStatus {
 
     /** 与 WatchaReviewLedger.STRIKE_LIMIT 对应：strikes 达到 2 就自动停写猹评。 */
     static final int STRIKE_LIMIT = 2;
+    /** 与 WatchaReviewLedger 的停写天数对应；期满后台账会自动清零恢复。 */
+    static final int PAUSE_DAYS = 7;
 
     private static final String SESSION_FILE = "watcha-session.json";
     private static final String LEDGER_FILE = "watcha-review-ledger.json";
 
     private WatchaStatus() {
+    }
+
+    /**
+     * 停写是否仍然有效。
+     * <p>
+     * 以前只看 {@code strikes >= 2}，而 strikes 只增不减，页面上会永远显示「已停写」。
+     * 现在与任务侧一致：有 {@code paused_since} 时从那天起算 7 天，期满就不算停写；
+     * 老台账没有这个字段时按「今天刚开始停」处理，和 {@code WatchaReviewLedger.load} 的兜底一致。
+     */
+    static boolean pausedNow(int strikes, String pausedSince) {
+        if (strikes < STRIKE_LIMIT) {
+            return false;
+        }
+        if (StrUtil.isBlank(pausedSince)) {
+            return true;
+        }
+        try {
+            LocalDate since = LocalDate.parse(pausedSince.trim());
+            return LocalDate.now(org.jayjay.autosignin.util.Clock.SHANGHAI).isBefore(since.plusDays(PAUSE_DAYS));
+        } catch (java.time.format.DateTimeParseException e) {
+            // 字段写坏了就按仍在停写处理，不因为解析失败而放开。
+            return true;
+        }
+    }
+
+    /**
+     * 停写预计结束日期（那天开始恢复）。没有 paused_since 的旧台账返回 null：
+     * 无法知道停写从哪天开始，就不该编一个日期——用「今天 + 7」会每天往后漂，
+     * 页面上看起来永远还有一周才恢复。任务侧会把兜底值落盘，正常跑过一次后就有真实日期了。
+     */
+    static String pausedUntil(int strikes, String pausedSince) {
+        if (strikes < STRIKE_LIMIT || StrUtil.isBlank(pausedSince)) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(pausedSince.trim()).plusDays(PAUSE_DAYS).toString();
+        } catch (java.time.format.DateTimeParseException e) {
+            return null;
+        }
     }
 
     static SiteStatus build(Path stateDir, SiteResult result) {
@@ -82,9 +124,10 @@ final class WatchaStatus {
                 JSONObject data = JSONUtil.parseObj(
                         StateStore.readText(ledger));
                 int strikes = data.getInt("strikes", 0);
+                String pausedSince = data.getStr("paused_since");
                 JSONArray published = data.getJSONArray("published");
                 int count = published == null ? 0 : published.size();
-                boolean paused = strikes >= STRIKE_LIMIT;
+                boolean paused = pausedNow(strikes, pausedSince);
                 ledgerFields.add(SiteStatus.Field.of("已发猹评", count + " 条"));
                 ledgerFields.add(SiteStatus.Field.of("strikes", String.valueOf(strikes),
                         strikes > 0 ? (paused ? SiteStatus.Level.BAD : SiteStatus.Level.WARN)
@@ -93,7 +136,9 @@ final class WatchaStatus {
                         paused ? SiteStatus.Level.BAD : SiteStatus.Level.OK));
                 if (paused) {
                     bad = true;
-                    builder.problem("猹评已停写（strikes " + strikes + "）");
+                    String until = pausedUntil(strikes, pausedSince);
+                    builder.problem("猹评已停写（strikes " + strikes + "）" + (until == null
+                            ? "，跑过一次签到后会算出恢复日期" : "，预计 " + until + " 恢复"));
                 } else if (strikes > 0) {
                     warn = true;
                 }
