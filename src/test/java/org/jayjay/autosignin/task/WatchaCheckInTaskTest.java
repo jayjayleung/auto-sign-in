@@ -8,6 +8,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.jayjay.autosignin.entity.SiteResult;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -62,6 +63,8 @@ public class WatchaCheckInTaskTest {
     private volatile int weeklyPostCount;
     private volatile boolean postProgressLags;
     private volatile int pendingPosts;
+    /** 非空时，发布猹评的接口返回这条 message 和对应状态码，模拟站点处罚。 */
+    private volatile String reviewRejectMessage = "";
     private volatile String aiMode = "ok";
     private volatile boolean postedToday;
     private volatile boolean postedYesterday;
@@ -113,6 +116,7 @@ public class WatchaCheckInTaskTest {
         weeklyPostCount = 0;
         postProgressLags = false;
         pendingPosts = 0;
+        reviewRejectMessage = "";
         aiMode = "ok";
         reviewPosts.set(0);
         reviewRequests.set(0);
@@ -249,6 +253,164 @@ public class WatchaCheckInTaskTest {
     @After
     public void tearDown() {
         server.stop(0);
+    }
+
+    // ==================== 站点禁言与真实失败 ====================
+
+    @Test
+    public void 站点禁言记进处罚记录且不算签到失败() throws Exception {
+        // 线上实况 2026-12-05：签到成功、瓜子照发，只有「发布猹评」返回
+        // 「你已被监猹委封禁，解封时间 2026-12-11 19:09:52」。
+        reviewRejectMessage = "你已被监猹委封禁，解封时间 2026-12-11 19:09:52";
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("签到本身成功，不该判成失败", SiteResult.RESTRICTED,
+                task.getNotificationSection().getResult());
+        String message = task.getMessageBlocks().toString();
+        assertTrue("要说清是站点禁言：" + message, message.contains("已被监猹委禁言至 2026-12-11 19:09"));
+        assertTrue("要标明不是故障：" + message, message.contains("非故障"));
+        assertFalse("不能和台账熔断说成同一件事：" + message, message.contains("已自动停写"));
+        // 处罚记录必须落盘：下次运行要靠它跳过，而不是每天再撞一次门。
+        String saved = new String(java.nio.file.Files.readAllBytes(
+                new java.io.File(stateDir, "watcha-restriction.json").toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("要记下解封时间：" + saved, saved.contains("2026-12-11T11:09:52Z"));
+        assertEquals("禁言不该混进 strikes", 0,
+                WatchaReviewLedger.load(new java.io.File(stateDir, "watcha-review-ledger.json")).strikes());
+    }
+
+    @Test
+    public void 禁言期内不再挑产品也不再调AI() throws Exception {
+        // 记录一条仍在有效期内的处罚，确认猹评链路整条跳过：
+        // 不接任务、不读产品、不生成文案，也不再等随机延迟。
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
+                ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(3600) + "\","
+                        + "\"until\":\"" + java.time.Instant.now().plusSeconds(86400) + "\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "true");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("禁言期不该发猹评", 0, reviewPosts.get());
+        assertEquals("禁言期不该调 AI", 0, aiRequests.get());
+        assertEquals("禁言期不该发帖子", 0, discussRequests.get());
+        assertEquals("禁言期不该接任务", 0, receiveRequests.get());
+        assertEquals("签到照常", 1, checkInRequests.get());
+        assertEquals(SiteResult.RESTRICTED, task.getNotificationSection().getResult());
+        assertTrue(task.getMessageBlocks().toString().contains("已被监猹委禁言至"));
+    }
+
+    @Test
+    public void 禁言到期后重新提交() throws Exception {
+        // 解封时间已过：不能再拿旧记录挡着，否则停写会永久化。
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
+                ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(86400) + "\","
+                        + "\"until\":\"" + java.time.Instant.now().minusSeconds(60) + "\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("禁言已结束，应当恢复发布", 1, reviewPosts.get());
+        assertEquals(SiteResult.OK, task.getNotificationSection().getResult());
+    }
+
+    @Test
+    public void 真实异常仍然判成失败() {
+        // 以前 catch 里只打日志不改状态，推送写「未完成」而看板显示「正常」。
+        // 非禁言的异常必须落成 FAILED，看板才会标红。
+        Map<String, String> environment = account();
+        environment.put("WATCHA_AUTO_REVIEW", "true");
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        // 任务中心不可用但没有处罚字样，属于真实故障。
+        userPostsFail = true;
+
+        WatchaCheckInTask task = task(environment);
+        questServerFailsQuests();
+
+        task.run();
+
+        assertEquals("真实异常要计入，否则异常数永远是 0", SiteResult.FAILED,
+                task.getNotificationSection().getResult());
+        assertTrue(task.getMessageBlocks().toString().contains("任务结果：未完成"));
+    }
+
+    @Test
+    public void 处罚记录读不出来时按仍在禁言处理() throws Exception {
+        // fail-closed：拿不准就不提交，代价只是少发一天，不会误发。
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
+                "{broken".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("记录读不出来时不该提交", 0, reviewPosts.get());
+        assertEquals(SiteResult.RESTRICTED, task.getNotificationSection().getResult());
+        // 坏文件不能被覆盖，保留现场等人处理。
+        assertEquals("{broken", new String(java.nio.file.Files.readAllBytes(
+                new java.io.File(stateDir, "watcha-restriction.json").toPath()),
+                java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void 解封时间解析不出来时停一天再试() {
+        java.time.Instant until = WatchaRestriction.untilOf("你已被监猹委封禁");
+        assertNull("站点没给时间就不要编", until);
+        java.time.Instant parsed = WatchaRestriction.untilOf("你已被监猹委封禁，解封时间 2026-12-11 19:09:52");
+        assertEquals("站点时间按上海时区解释，不能按容器时区算",
+                java.time.Instant.parse("2026-12-11T11:09:52Z"), parsed);
+        // 没有秒也认。
+        assertEquals(java.time.Instant.parse("2026-12-11T11:09:00Z"),
+                WatchaRestriction.untilOf("解封时间：2026-12-11 19:09"));
+    }
+
+    @Test
+    public void 普通报错不会被误判成禁言() {
+        assertFalse(WatchaRestriction.isMuteMessage("发布猹评失败：HTTP 500 busy"));
+        assertFalse(WatchaRestriction.isMuteMessage("帖子已被删除"));
+        assertTrue(WatchaRestriction.isMuteMessage("你已被监猹委封禁，解封时间 2026-12-11 19:09:52"));
+        assertTrue(WatchaRestriction.isMuteMessage("账号已被禁言"));
+    }
+
+    private void questServerFailsQuests() {
+        questServerEnabled = true;
+        server.createContext("/api/v2/quests/", exchange -> {
+            readBody(exchange);
+            json(exchange, 500, "{\"statusCode\":500,\"message\":\"任务服务暂不可用\"}");
+        });
+        server.createContext("/api/v2/users/10174946/posts", this::handleUserPosts);
+        server.createContext("/api/v2/products/", this::handleProduct);
+        server.createContext("/api/v2/products", this::handleProductList);
     }
 
     @Test
@@ -1302,6 +1464,13 @@ public class WatchaCheckInTaskTest {
         if (path.contains("/reviews")) {
             reviewRequests.incrementAndGet();
             if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                if (!reviewRejectMessage.isEmpty()) {
+                    // 线上实况：提交猹评时站点返回「你已被监猹委封禁，解封时间 …」。
+                    json(exchange, 403, JSONUtil.createObj()
+                            .set("statusCode", 403)
+                            .set("message", reviewRejectMessage).toString());
+                    return;
+                }
                 reviewBody.set(requestBody);
                 reviewPosts.incrementAndGet();
                 myReviewExists = true;

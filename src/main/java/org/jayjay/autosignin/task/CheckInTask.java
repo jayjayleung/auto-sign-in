@@ -164,12 +164,24 @@ public abstract class CheckInTask {
     }
 
     /**
+     * 标记本次被站点限制：签到成功，但有一项动作被站点明确挡住（限期禁言等）。
+     * <p>
+     * 与 {@link #markFailed()} 的区别是「账号还能用，只是某个动作暂停」，
+     * 不计入异常数；与 {@link #markSkipped()} 的区别是这不是我们主动放弃的。
+     */
+    protected void markRestricted() {
+        if (result != SiteResult.FAILED) {
+            result = SiteResult.RESTRICTED;
+        }
+    }
+
+    /**
      * 标记本次被主动跳过：额度受限、没有合适目标、按配置关闭。
      * <p>
      * 与失败的区别是不计入异常数、也不该触发连续失败熔断。
      */
     protected void markSkipped() {
-        if (result != SiteResult.FAILED) {
+        if (result != SiteResult.FAILED && result != SiteResult.RESTRICTED) {
             result = SiteResult.SKIPPED;
         }
     }

@@ -35,6 +35,8 @@ final class WatchaStatus {
 
     private static final String SESSION_FILE = "watcha-session.json";
     private static final String LEDGER_FILE = "watcha-review-ledger.json";
+    /** 与 {@link org.jayjay.autosignin.task.WatchaRestriction#FILE_NAME} 对应。 */
+    private static final String RESTRICTION_FILE = "watcha-restriction.json";
 
     private WatchaStatus() {
     }
@@ -156,10 +158,53 @@ final class WatchaStatus {
         }
         cards.add(SiteStatus.Card.of("猹评台账", ledgerFields));
 
+        // ===== 站点处罚 =====
+        // 与台账分开显示：台账是我们自己的推断（可能误判），这里是站点的明确判定（带解封时间）。
+        // 两者同时存在时页面上要能分清「谁在停手」，否则会以为站点已经放行而实际还在禁言中。
+        Path restriction = stateDir == null ? null : stateDir.resolve(RESTRICTION_FILE);
+        if (restriction != null && Files.isRegularFile(restriction)) {
+            List<SiteStatus.Field> muteFields = new ArrayList<SiteStatus.Field>();
+            try {
+                JSONObject data = JSONUtil.parseObj(StateStore.readText(restriction));
+                String until = StrUtil.nullToEmpty(data.getStr("until"));
+                String since = StrUtil.nullToEmpty(data.getStr("since"));
+                String reason = StrUtil.nullToEmpty(data.getStr("reason"));
+                String untilText = muteTime(until);
+                boolean active = muteActive(since, until);
+                muteFields.add(SiteStatus.Field.of("状态", active ? "禁言中" : "已结束",
+                        active ? SiteStatus.Level.WARN : SiteStatus.Level.OK));
+                muteFields.add(SiteStatus.Field.of("种类", "限期禁言"));
+                muteFields.add(SiteStatus.Field.of("记录于", muteTime(since)));
+                muteFields.add(SiteStatus.Field.of("解封时间",
+                        StrUtil.isBlank(untilText) ? "站点未给出（24 小时后重试）" : untilText));
+                if (StrUtil.isNotBlank(reason)) {
+                    muteFields.add(SiteStatus.Field.of("站点原文", reason));
+                }
+                if (active) {
+                    // 签到还能过，只是猹评被停，是「提示」不是「故障」：页面上不该红成一片。
+                    warn = true;
+                    builder.problem("猹评被站点禁言" + (StrUtil.isBlank(untilText)
+                            ? "" : "至 " + untilText));
+                }
+            } catch (Exception e) {
+                // 读不出来按仍在禁言处理，与任务侧的 fail-closed 一致。
+                muteFields.add(SiteStatus.Field.of("状态", "处罚记录读不出来，已按禁言处理",
+                        SiteStatus.Level.BAD));
+                bad = true;
+                builder.problem("处罚记录读不出来");
+            }
+            cards.add(SiteStatus.Card.of("站点处罚", muteFields));
+        }
+
         // ===== 总体判定 =====
         if (result == SiteResult.FAILED) {
             bad = true;
             builder.problem("本次签到失败");
+        }
+        if (result == SiteResult.RESTRICTED && !warn && !bad) {
+            // 站点处罚卡已经给了更具体的问题描述时不再重复；否则至少标成有提示。
+            builder.problem("本次有一项动作被站点限制");
+            warn = true;
         }
         for (SiteStatus.Card card : cards) {
             builder.card(card);
@@ -168,8 +213,65 @@ final class WatchaStatus {
         SiteStatus.Level overall = bad ? SiteStatus.Level.BAD : warn ? SiteStatus.Level.WARN
                 : disabled ? SiteStatus.Level.MUTE : SiteStatus.Level.OK;
         return builder.level(overall)
-                .headline(disabled ? "已按配置关闭" : bad ? "需要处理" : warn ? "有提示" : "正常")
+                .headline(disabled ? "已按配置关闭"
+                        : bad ? "需要处理"
+                        : muteActiveNow(stateDir) ? "站点禁言中"
+                        : warn ? "有提示" : "正常")
                 .build();
+    }
+
+    /** 现在是否处于站点处罚期；读不出来按「仍在处罚」处理，与任务侧一致。 */
+    private static boolean muteActiveNow(Path stateDir) {
+        Path file = stateDir == null ? null : stateDir.resolve(RESTRICTION_FILE);
+        if (file == null || !Files.isRegularFile(file)) {
+            return false;
+        }
+        try {
+            JSONObject data = JSONUtil.parseObj(StateStore.readText(file));
+            return muteActive(data.getStr("since"), data.getStr("until"));
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /**
+     * 处罚是否仍在生效。
+     * <p>
+     * 与任务侧 {@code WatchaRestriction.active} 保持同一判定：有解封时间就比解封时间，
+     * 没有就按记录时间 + 24 小时算，避免两边各算一遍得出不同结论。
+     */
+    static boolean muteActive(String since, String until) {
+        java.time.Instant start = parseMuteTime(since);
+        if (start == null) {
+            return false;
+        }
+        java.time.Instant end = parseMuteTime(until);
+        if (end == null) {
+            end = start.plus(java.time.Duration.ofHours(24));
+        }
+        return java.time.Instant.now().isBefore(end);
+    }
+
+    /** 处罚时间展示；空值或格式不对返回空串，不编日期。 */
+    static String muteTime(String text) {
+        java.time.Instant instant = parseMuteTime(text);
+        return instant == null ? "" : StatusFiles.time(instant.toEpochMilli());
+    }
+
+    private static java.time.Instant parseMuteTime(String text) {
+        if (StrUtil.isBlank(text)) {
+            return null;
+        }
+        try {
+            return java.time.OffsetDateTime.parse(text.trim()).toInstant();
+        } catch (Exception e) {
+            try {
+                return java.time.LocalDateTime.parse(text.trim())
+                        .atZone(org.jayjay.autosignin.util.Clock.SHANGHAI).toInstant();
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
     }
 
     /**

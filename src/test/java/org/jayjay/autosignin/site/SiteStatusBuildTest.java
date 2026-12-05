@@ -198,6 +198,95 @@ public class SiteStatusBuildTest {
         assertNull("日期写坏时也不编", WatchaStatus.pausedUntil(2, "not-a-date"));
     }
 
+    // ==================== 站点处罚（限期禁言） ====================
+
+    @Test
+    public void 禁言期内看板是提示级别而不是故障() throws Exception {
+        // 签到照常成功，只有猹评被站点停掉。报成 BAD 会让人以为账号出了问题，
+        // 但它其实是站点给的限期处罚，到期自己解除。
+        Path dir = prepare();
+        writeRestriction(dir, -3600, 86400);
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
+
+        assertEquals(SiteStatus.Level.WARN, status.level());
+        assertEquals("站点禁言中", status.headline());
+        assertTrue("要说清是禁言：" + status.problems(),
+                status.problems().toString().contains("猹评被站点禁言"));
+        SiteStatus.Field state = fieldOf(status, "站点处罚", "状态");
+        assertEquals("禁言中", state.value());
+        assertEquals(SiteStatus.Level.WARN, state.level());
+    }
+
+    @Test
+    public void 禁言给出去掉时区的解封时间也能显示() throws Exception {
+        // 站点给的是不带偏移量的本地时间，手写文件时也可能不带；按上海时区解释。
+        Path dir = prepare();
+        Files.write(dir.resolve("watcha-restriction.json"),
+                ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"2026-12-05T19:09:52+08:00\","
+                        + "\"until\":\"2026-12-11T19:09:52\"}")
+                        .getBytes(StandardCharsets.UTF_8));
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
+
+        assertEquals("2026-12-11 19:09:52",
+                fieldOf(status, "站点处罚", "解封时间").value());
+    }
+
+    @Test
+    public void 禁言过期后不再报警() throws Exception {
+        // 到期不清理就会变成永久停写：页面天天红着，实际早已可以发。
+        Path dir = prepare();
+        writeSession(dir);
+        writeRestriction(dir, -3 * 86400, -60);
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.OK);
+
+        assertEquals(SiteStatus.Level.OK, status.level());
+        assertEquals("正常", status.headline());
+        assertEquals("已结束", fieldOf(status, "站点处罚", "状态").value());
+        assertFalse("过期了不该再报禁言：" + status.problems(),
+                status.problems().toString().contains("禁言"));
+    }
+
+    @Test
+    public void 禁言卡与台账卡分开显示() throws Exception {
+        // 两者语义不同，混在一起就分不清「站点在停」还是「我们自己熔断」。
+        Path dir = prepare();
+        writeRestriction(dir, -3600, 86400);
+        Files.write(dir.resolve("watcha-review-ledger.json"),
+                "{\"strikes\":0,\"published\":[]}".getBytes(StandardCharsets.UTF_8));
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
+
+        assertEquals("0", fieldOf(status, "猹评台账", "strikes").value());
+        assertEquals("禁言中", fieldOf(status, "站点处罚", "状态").value());
+        assertEquals("正常", fieldOf(status, "猹评台账", "状态").value());
+    }
+
+    @Test
+    public void 处罚记录坏掉按仍在禁言处理() throws Exception {
+        Path dir = prepare();
+        Files.write(dir.resolve("watcha-restriction.json"), "{broken".getBytes(StandardCharsets.UTF_8));
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
+
+        assertEquals("读不出来不能显示成已解封", SiteStatus.Level.BAD, status.level());
+        assertTrue(status.problems().toString().contains("处罚记录读不出来"));
+    }
+
+    @Test
+    public void 没有处罚记录时不显示处罚卡() throws Exception {
+        Path dir = prepare();
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.OK);
+
+        for (SiteStatus.Card card : status.cards()) {
+            assertFalse("没记录过就不该有这张卡：" + card.title(), "站点处罚".equals(card.title()));
+        }
+    }
+
     // ==================== 锁定时长 ====================
 
     @Test
@@ -234,6 +323,24 @@ public class SiteStatusBuildTest {
     private static void writeLock(Path dir, String body) throws Exception {
         Files.write(dir.resolve("siemens-lock-abc.json"),
                 ("{" + body + "}").getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 写一份站点处罚记录；两个参数都是相对现在的秒数（负数表示过去）。 */
+    private static void writeRestriction(Path dir, long sinceOffsetSeconds, long untilOffsetSeconds)
+            throws Exception {
+        java.time.Instant since = java.time.Instant.now().plusSeconds(sinceOffsetSeconds);
+        java.time.Instant until = java.time.Instant.now().plusSeconds(untilOffsetSeconds);
+        Files.write(dir.resolve("watcha-restriction.json"),
+                ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"" + since + "\",\"until\":\"" + until + "\"}")
+                        .getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 写一份会话文件：没有会话时页面会额外报一条「会话：无」，会干扰级别断言。 */
+    private static void writeSession(Path dir) throws Exception {
+        Files.write(dir.resolve("watcha-session.json"),
+                "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"saved_at\":1764892800000}"
+                        .getBytes(StandardCharsets.UTF_8));
     }
 
     private static SiteStatus.Field fieldOf(SiteStatus status, String cardTitle, String label) {

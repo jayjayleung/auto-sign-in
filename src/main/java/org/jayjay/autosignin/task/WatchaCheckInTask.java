@@ -137,6 +137,13 @@ public class WatchaCheckInTask extends CheckInTask {
     /** 猹评台账：发过什么、还在不在。用来在被折叠时自动停手。 */
     private final WatchaReviewLedger ledger;
     private static final String LEDGER_FILE = "watcha-review-ledger.json";
+    /**
+     * 站点处罚记录：监猹委给的限期禁言。
+     * 与台账严格分开——那是我们自己的推断（可能误判），这是站点给的明确判定（带解封时间），
+     * 恢复机制也相反（到期自动解除，不用清零）。
+     */
+    private final WatchaRestriction restriction;
+    private final File restrictionFile;
     private final String baseUrl;
     private final String loginUrl;
     private final String userUrl;
@@ -165,6 +172,8 @@ public class WatchaCheckInTask extends CheckInTask {
                 : new File(dir.trim());
         this.sessionFile = new File(stateDir, "watcha-session.json");
         this.ledger = WatchaReviewLedger.load(new File(stateDir, LEDGER_FILE));
+        this.restrictionFile = new File(stateDir, WatchaRestriction.FILE_NAME);
+        this.restriction = WatchaRestriction.read(restrictionFile);
         this.copywriter = new WatchaAiCopywriter(environment);
         String normalizedBaseUrl = trimTrailingSlash(baseUrl);
         this.baseUrl = normalizedBaseUrl;
@@ -403,35 +412,100 @@ public class WatchaCheckInTask extends CheckInTask {
 
         try {
             JSONObject items = fetchQuests(token);
-            // 接任务必须排在任何「今天写不写」的判断之前：任务还没接取时站点不给 product_ids，
-            // 拿空推荐位去判「评没评过」会把「今天还没发推荐」误判成「推荐产品都已评过」。
-            if ((publishPost || publishReview) && receiveIfNeeded(items, token)) {
+            // 站点处罚优先于一切写操作：禁言期内提交只会被拒，白花 AI 调用和随机延迟，
+            // 反复撞门还可能被当成屡次违规加重处罚。签到与领奖不受影响，照常跑。
+            boolean muted = restriction.active(Instant.now());
+            if (muted) {
+                // 签到本身成功了，只是猹评被停：标成 RESTRICTED（看板黄色），不是失败。
+                markRestricted();
+                addMuteMessage(run.block);
+            } else if ((publishPost || publishReview) && receiveIfNeeded(items, token)) {
+                // 接任务必须排在任何「今天写不写」的判断之前：任务还没接取时站点不给 product_ids，
+                // 拿空推荐位去判「评没评过」会把「今天还没发推荐」误判成「推荐产品都已评过」。
                 items = fetchQuests(token);
             }
-            if (publishReview) {
+            if (publishReview && !muted) {
                 publishReview(items, token, run);
             }
-            if (publishReview && optionEnabled(REPLY_KEY, run.block, true)) {
+            if (publishReview && !muted && optionEnabled(REPLY_KEY, run.block, true)) {
                 replyToOthers(token, run);
             }
-            if (remindReview) {
+            if (remindReview && !muted) {
+                // 禁言期提醒「体验后去写猹评」没有意义，写了也提交不了。
                 remindReview(items, token, run);
             }
-            if (publishPost) {
+            if (publishPost && !muted) {
                 publishPosts(items, token, run);
             }
             // 猹评也会让每日任务变成可领取，所以只要今天写过东西就去收一次奖励，
             // 不再要求必须同时开了发帖（以前只开猹评时奖励会一直挂着没人领）
-            if (publishPost || publishReview) {
+            if ((publishPost || publishReview) && !muted) {
                 claimWithRetry(token, run);
+            } else if (muted) {
+                // 禁言期没有新进度，但历史可领的奖励仍该收掉，不该因为禁言而漏掉。
+                claimQuietly(token, run);
             }
         } catch (Exception e) {
             String error = safeMessage(e.getMessage());
-            System.err.println("[观猹] 任务失败：" + error);
-            run.block.addLine("任务结果：未完成");
-            run.block.addLine("原因：", error);
+            if (WatchaRestriction.isMuteMessage(error)) {
+                // 站点明确说停手：记进处罚记录（到期自然失效），不当成签到失败。
+                recordRestriction(error);
+                markRestricted();
+                addMuteMessage(run.block);
+                System.err.println("[观猹] 站点禁言：" + error);
+                claimQuietly(token, run);
+            } else {
+                // 以前这里只打一行日志、不改状态，于是推送写「未完成」、看板显示「正常」、
+                // 异常数还是 0，三个地方各说各话。真实异常必须落成 FAILED，看板才会标红。
+                markFailed();
+                System.err.println("[观猹] 任务失败：" + error);
+                run.block.addLine("任务结果：未完成");
+                run.block.addLine("原因：", error);
+            }
         }
         addMessage(run.block);
+    }
+
+    /**
+     * 把「已被监猹委禁言」写进通知。
+     * <p>
+     * 和台账熔断（「已自动停写」）分开说：那条是我们自己的推断，这条是站点给的处罚，
+     * 有明确解封时间、到期自己失效，不需要人工处理。
+     */
+    private void addMuteMessage(MessageBlock block) {
+        String until = restriction.untilText();
+        if (restriction.unreadable()) {
+            block.addLine("今日猹评：已按禁言处理（处罚记录读取失败，无法确认解封时间）");
+            block.addLine("建议：", "人工看一眼账号；确认后删除 state/auto-sign-in/watcha-restriction.json");
+            return;
+        }
+        if (StrUtil.isBlank(until)) {
+            block.addLine("今日猹评：已被监猹委禁言（站点未给解封时间，24 小时后重试）");
+        } else {
+            block.addLine("今日猹评：已被监猹委禁言至 ", until, "（站点处罚，非故障）");
+        }
+        if (StrUtil.isNotBlank(restriction.reason())) {
+            block.addLine("站点原文：", restriction.reason());
+        }
+        block.addLine("说明：", "签到与领奖照常，禁言期内不提交猹评、回评和帖子");
+    }
+
+    /** 记录站点处罚并落盘；同一段文案不会重复记。 */
+    private void recordRestriction(String message) {
+        if (restriction.record(message, Instant.now())) {
+            restriction.save(restrictionFile);
+            System.out.println("[观猹] 已记录站点禁言，解封时间："
+                    + StrUtil.blankToDefault(restriction.untilText(), "未给出"));
+        }
+    }
+
+    /** 领奖失败不能反过来把签到判成失败，也不能盖掉禁言提示，所以单独吞掉异常。 */
+    private void claimQuietly(String token, QuestRun run) {
+        try {
+            claimWithRetry(token, run);
+        } catch (Exception e) {
+            System.out.println("[观猹] 领取奖励失败（不影响签到）：" + safeMessage(e.getMessage()));
+        }
     }
 
     private boolean optionEnabled(String key, MessageBlock block) {
