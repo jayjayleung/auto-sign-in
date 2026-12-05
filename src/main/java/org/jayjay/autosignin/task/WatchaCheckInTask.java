@@ -383,11 +383,18 @@ public class WatchaCheckInTask extends CheckInTask {
     }
 
     /**
-     * 任务中心：两个开关互相独立。
+     * 任务中心：三个开关各自控制一条链路。
      * <p>
      * {@code WATCHA_AUTO_REVIEW} 只在通知里列出当日推荐产品和体验入口，由本人体验后手写猹评——
      * 站点规范禁止通篇 AI 生成，自动提交有折叠和封号风险，所以这条链路不自动发布。
-     * {@code WATCHA_PUBLISH_POST} 控制讨论帖，发帖目前没有风控问题，可以单独打开。
+     * {@code WATCHA_PUBLISH_POST} 控制讨论帖，{@code WATCHA_PUBLISH_REVIEW} 控制自动猹评（含偶发回评）。
+     * <p>
+     * <b>三个写操作共用同一套账号级封禁，不存在「关掉猹评只开帖子就安全」这种规避。</b>
+     * 2026-12-05 实测：账号被监猹委限期禁言后，发猹评、回评、发帖三个接口在参数校验之前
+     * 就一律返回「你已被监猹委封禁，解封时间 …」，逐字相同；而签到与领奖照常。
+     * 所以封禁期必须三者一起停（见 {@code completeQuests} 的 {@code stopped}），
+     * 单独关掉一个开关只是少踩一次门，不会让另一个变得可用。
+     * <p>
      * 旧键 {@code WATCHA_PUBLISH} 作为讨论帖开关的后备值，{@code WATCHA_REVIEW_REMINDER} 作为猹评提醒的后备值。
      */
     // ==================== 任务与领奖 ====================

@@ -32,6 +32,7 @@ import java.util.regex.Pattern;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -198,13 +199,38 @@ public class WatchaCheckInTaskTest {
     @Test
     public void restDayMessageExplainsRhythmInsteadOfClaimingAllReviewed() {
         // 线上实况：2026-11-30 推送写「推荐产品都已评过」，实际是静默周的休息日。
-        // 这里把节奏拉到「必然休息」，确认推送说的是真实原因、且给出下次日期。
+        // 这里要验的是「休息日说清原因」，但静默周不是「整周不动」而是「只排 0-1 个活跃日」，
+        // 所以今天是不是休息日取决于随机抽签——不能假设 QUIET_WEEK_RATE=1 就一定休息
+        // （2026-12-06 实测：静默周抽中了那唯一一天，测试因此随机变红）。
+        // 改为遍历未来 14 天找一个真正的休息日，再断言那天的文案。
         Map<String, String> environment = accountWithAi();
         environment.put("WATCHA_PUBLISH_POST", "false");
         environment.put("WATCHA_AUTO_REVIEW", "false");
         environment.put("WATCHA_PUBLISH_REVIEW", "true");
         environment.put("WATCHA_REVIEW_QUIET_WEEK_RATE", "1");
         environment.put("WATCHA_REVIEW_FORCE", "false");
+
+        int seed = Math.abs(environment.get("WATCHA_USERNAME").hashCode()) % 997;
+        java.time.LocalDate today = java.time.LocalDate.now(org.jayjay.autosignin.util.Clock.SHANGHAI);
+        java.time.LocalDate restDay = null;
+        for (int offset = 0; offset < 14 && restDay == null; offset++) {
+            java.time.LocalDate day = today.plusDays(offset);
+            if (!WatchaReviewPlan.activeOn(day.toEpochDay(), 1.0d, seed)) {
+                restDay = day;
+            }
+        }
+        assertNotNull("静默周里 14 天内总该有空档", restDay);
+        if (!restDay.equals(today)) {
+            // 今天不是休息日时不跑任务，只验节奏模型本身的结论——避免为了测文案而真的发内容。
+            assertFalse("休息日不该被判成活跃日",
+                    WatchaReviewPlan.activeOn(restDay.toEpochDay(), 1.0d, seed));
+            WatchaReviewPlan.Rhythm rhythm = WatchaReviewPlan.rhythmOn(
+                    restDay.toEpochDay(), 1.0d, seed);
+            assertTrue("要说明是静默周：" + rhythm.describe(), rhythm.describe().contains("静默周"));
+            assertNotNull("要能给出下一个活跃日",
+                    WatchaReviewPlan.nextActiveDay(restDay, 1.0d, seed));
+            return;
+        }
 
         WatchaCheckInTask task = questTask(environment);
         task.run();

@@ -18,6 +18,16 @@ import static org.junit.Assert.assertTrue;
 
 public class WatchaReviewLedgerTest {
 
+    /**
+     * 生产代码一律用 {@link org.jayjay.autosignin.util.Clock#SHANGHAI} 判断「今天」，
+     * 测试如果直接用 {@code LocalDate.now()} 就会跟容器/CI 的默认时区走。
+     * 北京时间跨天而 UTC 还没跨的那几个小时里，两者差一天，断言会莫名其妙变红
+     * （2026-12-06 00:11 实测：expected 2026-12-12 but was 2026-12-13）。
+     */
+    private static LocalDate today() {
+        return LocalDate.now(org.jayjay.autosignin.util.Clock.SHANGHAI);
+    }
+
     @Test
     public void countsLostReviewsAsStrikes() {
         WatchaReviewLedger ledger = new WatchaReviewLedger();
@@ -58,9 +68,9 @@ public class WatchaReviewLedgerTest {
         ledger.record(3L, 102, recent);
         Set<Long> alive = new HashSet<Long>();
         alive.add(3L);
-        assertFalse(ledger.paused(LocalDate.now()));
+        assertFalse(ledger.paused(today()));
         ledger.reconcile(alive);
-        assertTrue("两条同时消失，累计两次违规应当停写", ledger.paused(LocalDate.now()));
+        assertTrue("两条同时消失，累计两次违规应当停写", ledger.paused(today()));
     }
 
     @Test
@@ -75,10 +85,10 @@ public class WatchaReviewLedgerTest {
         Set<Long> alive = new HashSet<Long>();
         alive.add(3L);
         ledger.reconcile(alive);
-        assertTrue(ledger.paused(LocalDate.now()));
+        assertTrue(ledger.paused(today()));
 
-        LocalDate until = LocalDate.parse(ledger.pausedUntilText(LocalDate.now()));
-        assertEquals("结束日期应当从第一次达到阈值那天起算 7 天", LocalDate.now().plusDays(7), until);
+        LocalDate until = LocalDate.parse(ledger.pausedUntilText(today()));
+        assertEquals("结束日期应当从第一次达到阈值那天起算 7 天", today().plusDays(7), until);
         assertTrue("前一天仍在停写", ledger.paused(until.minusDays(1)));
         assertFalse("满 7 天当天开始恢复", ledger.paused(until));
     }
@@ -95,8 +105,8 @@ public class WatchaReviewLedgerTest {
         alive.add(3L);
         ledger.reconcile(alive);
 
-        String firstDay = ledger.pausedUntilText(LocalDate.now());
-        String threeDaysLater = ledger.pausedUntilText(LocalDate.now().plusDays(3));
+        String firstDay = ledger.pausedUntilText(today());
+        String threeDaysLater = ledger.pausedUntilText(today().plusDays(3));
         assertEquals("结束日期必须以停写开始日为准，不能随查询日漂移", firstDay, threeDaysLater);
     }
 
@@ -111,7 +121,7 @@ public class WatchaReviewLedgerTest {
         alive.add(3L);
         ledger.reconcile(alive);
 
-        LocalDate until = LocalDate.parse(ledger.pausedUntilText(LocalDate.now())).plusDays(7);
+        LocalDate until = LocalDate.parse(ledger.pausedUntilText(today())).plusDays(7);
         assertTrue("到期应当恢复", ledger.expireIfDue(until));
         assertEquals("恢复后 strikes 归零", 0, ledger.strikes());
         assertFalse(ledger.paused(until));
@@ -124,8 +134,8 @@ public class WatchaReviewLedgerTest {
         // 升级兼容：老台账没有 paused_since，不能因为缺字段就把已有的熔断当成不存在。
         WatchaReviewLedger ledger = WatchaReviewLedger.load(writeTemp(
                 "{\"strikes\":2,\"published\":[]}"));
-        assertTrue("够阈值的老台账仍应停写", ledger.paused(LocalDate.now()));
-        assertEquals(LocalDate.now().plusDays(7).toString(), ledger.pausedUntilText(LocalDate.now()));
+        assertTrue("够阈值的老台账仍应停写", ledger.paused(today()));
+        assertEquals(today().plusDays(7).toString(), ledger.pausedUntilText(today()));
     }
 
     @Test
@@ -142,12 +152,12 @@ public class WatchaReviewLedgerTest {
             throw new IllegalStateException(e);
         }
         assertTrue("载入时就该把停写开始日写回文件，实际：" + onDisk,
-                onDisk.contains("\"paused_since\":\"" + LocalDate.now() + "\""));
+                onDisk.contains("\"paused_since\":\"" + today() + "\""));
 
         // 第二天重读必须还是同一天开始，不能变成「今天刚开始停」
         WatchaReviewLedger reloaded = WatchaReviewLedger.load(file);
-        assertEquals("重读后结束日期不能漂", LocalDate.now().plusDays(7).toString(),
-                reloaded.pausedUntilText(LocalDate.now()));
+        assertEquals("重读后结束日期不能漂", today().plusDays(7).toString(),
+                reloaded.pausedUntilText(today()));
     }
 
     @Test
@@ -165,12 +175,12 @@ public class WatchaReviewLedgerTest {
         ledger.save(file);
 
         WatchaReviewLedger reloaded = WatchaReviewLedger.load(file);
-        assertEquals("paused_since 要能落盘重读", LocalDate.now().plusDays(7).toString(),
-                reloaded.pausedUntilText(LocalDate.now()));
-        assertTrue(reloaded.expireIfDue(LocalDate.now().plusDays(8)));
+        assertEquals("paused_since 要能落盘重读", today().plusDays(7).toString(),
+                reloaded.pausedUntilText(today()));
+        assertTrue(reloaded.expireIfDue(today().plusDays(8)));
         reloaded.save(file);
         assertFalse("恢复状态也要落盘，重读后不该再是停写",
-                WatchaReviewLedger.load(file).paused(LocalDate.now().plusDays(8)));
+                WatchaReviewLedger.load(file).paused(today().plusDays(8)));
     }
 
     @Test
@@ -203,7 +213,7 @@ public class WatchaReviewLedgerTest {
 
         assertEquals("空返回不该判为丢失", 0, ledger.reconcile(new HashSet<Long>()));
         assertEquals("strikes 必须还是 0", 0, ledger.strikes());
-        assertFalse("不能因此停写", ledger.paused(LocalDate.now()));
+        assertFalse("不能因此停写", ledger.paused(today()));
         assertTrue("但要标记为存疑，让人知道对账没成功", ledger.suspect());
     }
 
@@ -253,8 +263,8 @@ public class WatchaReviewLedgerTest {
         assertEquals(0, ledger.publishedCount());
         assertEquals(0, ledger.strikes());
         assertFalse(ledger.unreadable());
-        assertFalse(ledger.paused(LocalDate.now()));
-        assertNull(ledger.pausedUntilText(LocalDate.now()));
+        assertFalse(ledger.paused(today()));
+        assertNull(ledger.pausedUntilText(today()));
     }
 
     /** 把一段 JSON 写进临时文件，供 load 使用。 */
@@ -292,9 +302,9 @@ public class WatchaReviewLedgerTest {
         WatchaReviewLedger ledger = WatchaReviewLedger.load(file);
 
         assertTrue(ledger.unreadable());
-        assertTrue("读不出来的台账不能当成零违规继续发", ledger.paused(LocalDate.now()));
-        assertNull("不可读时不给结束日期，免得让人以为会自动恢复", ledger.pausedUntilText(LocalDate.now()));
-        assertFalse("不可读时不能靠到期自动恢复", ledger.expireIfDue(LocalDate.now().plusDays(30)));
+        assertTrue("读不出来的台账不能当成零违规继续发", ledger.paused(today()));
+        assertNull("不可读时不给结束日期，免得让人以为会自动恢复", ledger.pausedUntilText(today()));
+        assertFalse("不可读时不能靠到期自动恢复", ledger.expireIfDue(today().plusDays(30)));
     }
 
     @Test
