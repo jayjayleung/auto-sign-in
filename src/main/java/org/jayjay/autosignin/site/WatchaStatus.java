@@ -37,6 +37,8 @@ final class WatchaStatus {
     private static final String LEDGER_FILE = "watcha-review-ledger.json";
     /** 与 {@link org.jayjay.autosignin.task.WatchaRestriction#FILE_NAME} 对应。 */
     private static final String RESTRICTION_FILE = "watcha-restriction.json";
+    /** 与 {@link org.jayjay.autosignin.task.WatchaWarning#FILE_NAME} 对应。 */
+    private static final String WARNING_FILE = "watcha-warning.json";
 
     private WatchaStatus() {
     }
@@ -196,6 +198,43 @@ final class WatchaStatus {
             cards.add(SiteStatus.Card.of("站点处罚", muteFields));
         }
 
+        // ===== 站点警告 =====
+        // 既不是「已封禁」也不是「我们的推断」：站点已判定内容违规并折叠，给了一个整改窗口。
+        // 期间写操作全停，所以必须在页面上和「正常」区分开，否则看到正常就会以为可以继续发。
+        Path warning = stateDir == null ? null : stateDir.resolve(WARNING_FILE);
+        if (warning != null && Files.isRegularFile(warning)) {
+            List<SiteStatus.Field> warnFields = new ArrayList<SiteStatus.Field>();
+            try {
+                JSONObject data = JSONUtil.parseObj(StateStore.readText(warning));
+                String since = StrUtil.nullToEmpty(data.getStr("since"));
+                String until = StrUtil.nullToEmpty(data.getStr("until"));
+                String reason = StrUtil.nullToEmpty(data.getStr("reason"));
+                boolean active = warnActive(since, until);
+                String untilText = muteTime(until);
+                warnFields.add(SiteStatus.Field.of("状态", active ? "停写中" : "已结束",
+                        active ? SiteStatus.Level.WARN : SiteStatus.Level.OK));
+                warnFields.add(SiteStatus.Field.of("种类", "内容被判 AI 生成"));
+                warnFields.add(SiteStatus.Field.of("警告时间", muteTime(since)));
+                warnFields.add(SiteStatus.Field.of("停写至", StrUtil.isBlank(untilText) ? "—" : untilText));
+                if (StrUtil.isNotBlank(reason)) {
+                    warnFields.add(SiteStatus.Field.of("站点原文", reason));
+                }
+                if (active) {
+                    warn = true;
+                    builder.problem("猹评因站点警告停写"
+                            + (StrUtil.isBlank(untilText) ? "" : "至 " + untilText)
+                            + "（再犯将封 7 天）");
+                }
+            } catch (Exception e) {
+                // 读不出来按仍在停写处理，与任务侧一致。
+                warnFields.add(SiteStatus.Field.of("状态", "警告记录读不出来，已按停写处理",
+                        SiteStatus.Level.BAD));
+                bad = true;
+                builder.problem("警告记录读不出来");
+            }
+            cards.add(SiteStatus.Card.of("站点警告", warnFields));
+        }
+
         // ===== 总体判定 =====
         if (result == SiteResult.FAILED) {
             bad = true;
@@ -216,8 +255,23 @@ final class WatchaStatus {
                 .headline(disabled ? "已按配置关闭"
                         : bad ? "需要处理"
                         : muteActiveNow(stateDir) ? "站点禁言中"
+                        : warnActiveNow(stateDir) ? "站点警告停写中"
                         : warn ? "有提示" : "正常")
                 .build();
+    }
+
+    /** 现在是否处于站点警告的停写期；读不出来按「仍在停写」处理，与任务侧一致。 */
+    private static boolean warnActiveNow(Path stateDir) {
+        Path file = stateDir == null ? null : stateDir.resolve(WARNING_FILE);
+        if (file == null || !Files.isRegularFile(file)) {
+            return false;
+        }
+        try {
+            JSONObject data = JSONUtil.parseObj(StateStore.readText(file));
+            return warnActive(data.getStr("since"), data.getStr("until"));
+        } catch (Exception e) {
+            return true;
+        }
     }
 
     /** 现在是否处于站点处罚期；读不出来按「仍在处罚」处理，与任务侧一致。 */
@@ -256,6 +310,20 @@ final class WatchaStatus {
     static String muteTime(String text) {
         java.time.Instant instant = parseMuteTime(text);
         return instant == null ? "" : StatusFiles.time(instant.toEpochMilli());
+    }
+
+    /**
+     * 站的警告是否仍在停写期内。
+     * <p>
+     * 与任务侧 {@code WatchaWarning.active} 保持同一判定：都按文件里记的 until 比。
+     * 文件缺 until（手工改坏）时按「读不出来」处理，返回 true 保守停写。
+     */
+    static boolean warnActive(String since, String until) {
+        java.time.Instant end = parseMuteTime(until);
+        if (end == null) {
+            return !StrUtil.isBlank(since);
+        }
+        return java.time.Instant.now().isBefore(end);
     }
 
     private static java.time.Instant parseMuteTime(String text) {

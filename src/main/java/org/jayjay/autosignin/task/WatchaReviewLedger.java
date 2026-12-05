@@ -10,7 +10,7 @@ import org.jayjay.autosignin.util.Clock;
 import java.io.File;
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -52,6 +52,8 @@ final class WatchaReviewLedger {
     private boolean suspect;
     /** 台账文件存在但读不出来。此时按停写处理，且不覆盖原文件，等人看过再删。 */
     private boolean unreadable;
+    /** 本次对账里被站点折叠的条数，供通知区分「折叠」与「查不到」。 */
+    private int lastFolded;
 
     static WatchaReviewLedger load(File file) {
         WatchaReviewLedger ledger = new WatchaReviewLedger();
@@ -120,6 +122,11 @@ final class WatchaReviewLedger {
         published.add(new Entry(reviewId, productId, createdAt, false));
     }
 
+    /** 兼容只有「存活集合」的调用：折叠集合视为空。 */
+    int reconcile(Set<Long> aliveIds) {
+        return reconcile(aliveIds, Collections.<Long>emptySet());
+    }
+
     /**
      * 用「还能查到的猹评 id」核对台账，返回这次新发现的消失条数。
      * 只统计发布超过宽限期的，避免把还在审核的当成被删。
@@ -129,11 +136,20 @@ final class WatchaReviewLedger {
      * 真实场景下不可能所有历史猹评同时消失。这种情况下只标记 {@code suspect} 并告警，
      * 不计 strikes——否则一次空返回就能把 strikes 直接顶到阈值，误停 7 天且写进文件不会自愈。
      * 代价是「真的全部被删」要等到下一次对账才拦，晚一天不影响账号安全。
+     * <p>
+     * {@code foldedIds} 是站点自己标了折叠的条目，属于<b>直接证据</b>而不是「查不到」，
+     * 所以不受上面那道保护限制：2026-12 实测被折叠的猹评仍会出现在接口里，
+     * 只有 {@code status} 变成 2，如果把折叠也走「全部没命中」的宽容分支，
+     * 一旦全部被折叠（线上真实发生过），strikes 就永远停在 0，安全阀等于没有。
      */
-    int reconcile(Set<Long> aliveIds) {
+    int reconcile(Set<Long> aliveIds, Set<Long> foldedIds) {
+        Set<Long> folded = foldedIds == null ? Collections.<Long>emptySet() : foldedIds;
+        // 每次对账先清零：这两个都是「本次」的结论，留着上一轮的值会让通知重复报同一件事。
+        lastFolded = 0;
         int lost = 0;
         int checked = 0;
         int matched = 0;
+        boolean foldedEvidence = false;
         for (Entry entry : published) {
             if (entry.gone || entry.id <= 0) {
                 continue;
@@ -142,26 +158,41 @@ final class WatchaReviewLedger {
                 matched++;
                 continue;
             }
-            // 只有落在核对窗口内、且过了审核宽限期的条目才有资格被判为消失。
-            if (!olderThanGrace(entry.createdAt) || !withinWindow(entry.createdAt)) {
+            if (!withinWindow(entry.createdAt)) {
+                continue;
+            }
+            if (folded.contains(entry.id)) {
+                // 站点明说折叠了，不需要等宽限期：这条内容已经被判了。
+                checked++;
+                foldedEvidence = true;
+                continue;
+            }
+            // 只是「查不到」：只有过了审核宽限期才有资格被判为消失。
+            if (!olderThanGrace(entry.createdAt)) {
                 continue;
             }
             checked++;
         }
-        if (checked > 0 && matched == 0) {
+        if (checked > 0 && matched == 0 && !foldedEvidence) {
             suspect = true;
             System.out.println("[观猹] 对账存疑：台账里 " + checked + " 条待核对猹评一条都没查到，"
                     + "更像是接口异常而不是全被删除；本次不计违规");
             return 0;
-        }
-        suspect = false;
+        }        suspect = false;
         for (Entry entry : published) {
-            if (entry.gone || aliveIds.contains(entry.id) || !olderThanGrace(entry.createdAt)
-                    || !withinWindow(entry.createdAt)) {
+            if (entry.gone || aliveIds.contains(entry.id) || !withinWindow(entry.createdAt)) {
+                continue;
+            }
+            boolean foldedNow = folded.contains(entry.id);
+            if (!foldedNow && !olderThanGrace(entry.createdAt)) {
                 continue;
             }
             entry.gone = true;
             lost++;
+            if (foldedNow) {
+                lastFolded++;
+                System.out.println("[观猹] 猹评 " + entry.id + " 已被站点折叠");
+            }
         }
         if (lost > 0) {
             strikes += lost;
@@ -215,6 +246,16 @@ final class WatchaReviewLedger {
 
     int strikes() {
         return strikes;
+    }
+
+    /**
+     * 本次对账里新判定为折叠的条数。
+     * <p>
+     * 不是「接口返回了多少条 status=2」：那些里有发布已久、早被记成 gone 的历史条目，
+     * 重复报出来会让人以为今天又被折叠了五条。
+     */
+    int lastFolded() {
+        return lastFolded;
     }
 
     boolean unreadable() {

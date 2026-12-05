@@ -144,6 +144,12 @@ public class WatchaCheckInTask extends CheckInTask {
      */
     private final WatchaRestriction restriction;
     private final File restrictionFile;
+    /**
+     * 站点警告：审核判定「疑似 AI 生成」并折叠，再犯封 7 天。
+     * 和处罚的区别是「还没封，只是给了整改窗口」；和台账的区别是「站点已经判了，不是我们推断」。
+     */
+    private final WatchaWarning warning;
+    private final File warningFile;
     private final String baseUrl;
     private final String loginUrl;
     private final String userUrl;
@@ -174,6 +180,8 @@ public class WatchaCheckInTask extends CheckInTask {
         this.ledger = WatchaReviewLedger.load(new File(stateDir, LEDGER_FILE));
         this.restrictionFile = new File(stateDir, WatchaRestriction.FILE_NAME);
         this.restriction = WatchaRestriction.read(restrictionFile);
+        this.warningFile = new File(stateDir, WatchaWarning.FILE_NAME);
+        this.warning = WatchaWarning.read(warningFile);
         this.copywriter = new WatchaAiCopywriter(environment);
         String normalizedBaseUrl = trimTrailingSlash(baseUrl);
         this.baseUrl = normalizedBaseUrl;
@@ -411,38 +419,48 @@ public class WatchaCheckInTask extends CheckInTask {
         }
 
         try {
+            // 先读警告再拉任务：警告是站点提前给的，读到就不该再往下走任何写操作。
+            // 排在 fetchQuests 之前，是为了让任务接口偶发失败时也能发现警告。
+            checkSiteWarning(token, run);
             JSONObject items = fetchQuests(token);
+            // 判定顺序：站点处罚 → 站点警告 → 台账熔断 → 节奏模型。
+            // 处罚和警告都是站点已经明确判了，只是前者已经封了、后者还在给整改窗口。
             // 站点处罚优先于一切写操作：禁言期内提交只会被拒，白花 AI 调用和随机延迟，
             // 反复撞门还可能被当成屡次违规加重处罚。签到与领奖不受影响，照常跑。
             boolean muted = restriction.active(Instant.now());
+            boolean warned = !muted && warning.active(Instant.now());
             if (muted) {
                 // 签到本身成功了，只是猹评被停：标成 RESTRICTED（看板黄色），不是失败。
                 markRestricted();
                 addMuteMessage(run.block);
+            } else if (warned) {
+                markRestricted();
+                addWarningMessage(run.block);
             } else if ((publishPost || publishReview) && receiveIfNeeded(items, token)) {
                 // 接任务必须排在任何「今天写不写」的判断之前：任务还没接取时站点不给 product_ids，
                 // 拿空推荐位去判「评没评过」会把「今天还没发推荐」误判成「推荐产品都已评过」。
                 items = fetchQuests(token);
             }
-            if (publishReview && !muted) {
+            boolean stopped = muted || warned;
+            if (publishReview && !stopped) {
                 publishReview(items, token, run);
             }
-            if (publishReview && !muted && optionEnabled(REPLY_KEY, run.block, true)) {
+            if (publishReview && !stopped && optionEnabled(REPLY_KEY, run.block, true)) {
                 replyToOthers(token, run);
             }
-            if (remindReview && !muted) {
-                // 禁言期提醒「体验后去写猹评」没有意义，写了也提交不了。
+            if (remindReview && !stopped) {
+                // 停写期提醒「体验后去写猹评」没有意义，写了也提交不了。
                 remindReview(items, token, run);
             }
-            if (publishPost && !muted) {
+            if (publishPost && !stopped) {
                 publishPosts(items, token, run);
             }
             // 猹评也会让每日任务变成可领取，所以只要今天写过东西就去收一次奖励，
             // 不再要求必须同时开了发帖（以前只开猹评时奖励会一直挂着没人领）
-            if ((publishPost || publishReview) && !muted) {
+            if ((publishPost || publishReview) && !stopped) {
                 claimWithRetry(token, run);
-            } else if (muted) {
-                // 禁言期没有新进度，但历史可领的奖励仍该收掉，不该因为禁言而漏掉。
+            } else if (stopped) {
+                // 停写期没有新进度，但历史可领的奖励仍该收掉，不该因为停写而漏掉。
                 claimQuietly(token, run);
             }
         } catch (Exception e) {
@@ -497,6 +515,62 @@ public class WatchaCheckInTask extends CheckInTask {
             System.out.println("[观猹] 已记录站点禁言，解封时间："
                     + StrUtil.blankToDefault(restriction.untilText(), "未给出"));
         }
+    }
+
+    /**
+     * 读一次站内通知，把「疑似 AI 生成、已被折叠、再犯封 7 天」记进警告记录。
+     * <p>
+     * 这一步是纯只读的，失败不能影响签到：通知接口挂了就当天不知道有没有警告，
+     * 而不是把整个任务判成失败。所以异常只打日志。
+     * <p>
+     * 站点在通知里提前给过警告（2026-12-03 21:13），而程序此前从不读通知，
+     * 第二天照常提交、第三天被禁言。读一次的成本是一个 GET。
+     */
+    private void checkSiteWarning(String token, QuestRun run) {
+        JSONArray items;
+        try {
+            JSONObject data = requestData(authorized(HttpRequest.get(
+                    baseUrl + "/api/v2/notifications?limit=50"), token, "/notifications")
+                    .execute(), "读取站内通知");
+            items = data.getJSONArray("items");
+        } catch (Exception e) {
+            System.out.println("[观猹] 读取站内通知失败（不影响签到）：" + safeMessage(e.getMessage()));
+            return;
+        }
+        JSONObject latest = WatchaWarning.latestWarning(items);
+        if (latest == null) {
+            return;
+        }
+        JSONObject data = latest.getJSONObject("data");
+        String content = data == null ? "" : StrUtil.nullToEmpty(data.getStr("content"));
+        String noticeId = String.valueOf(latest.get("id"));
+        if (!warning.record(noticeId, latest.getStr("create_at"), content)) {
+            return;
+        }
+        warning.save(warningFile);
+        System.out.println("[观猹] 收到站内警告，停写至 " + warning.untilText() + "："
+                + StrUtil.maxLength(content, 80));
+        run.block.addLine("站点警告：", "内容被判疑似 AI 生成并折叠，停写至 " + warning.untilText());
+    }
+
+    /**
+     * 把「被站点警告、正在停写」写进通知。
+     * <p>
+     * 与禁言、台账熔断分开说：这是「还没封，但站点已经判了」，
+     * 站点原文里就写着再犯的后果，照抄给用户看比我们转述更准确。
+     */
+    private void addWarningMessage(MessageBlock block) {
+        if (warning.unreadable()) {
+            block.addLine("今日猹评：已按警告处理（警告记录读取失败，无法确认停写到哪天）");
+            block.addLine("建议：", "人工看一眼账号；确认后删除 state/auto-sign-in/watcha-warning.json");
+            return;
+        }
+        block.addLine("今日猹评：已停写（站点警告：内容被判疑似 AI 生成并折叠）");
+        block.addLine("停写至：", warning.untilText(), "（站点给的 7 天整改窗口，到期自动恢复）");
+        if (StrUtil.isNotBlank(warning.reason())) {
+            block.addLine("站点原文：", warning.reason());
+        }
+        block.addLine("说明：", "签到与领奖照常，警告期内不提交猹评、回评和帖子");
     }
 
     /** 领奖失败不能反过来把签到判成失败，也不能盖掉禁言提示，所以单独吞掉异常。 */
@@ -1226,6 +1300,7 @@ public class WatchaCheckInTask extends CheckInTask {
             return;
         }
         Set<Long> alive = new HashSet<Long>();
+        Set<Long> folded = new HashSet<Long>();
         try {
             String userId = loadUserId(token);
             if (StrUtil.isBlank(userId)) {
@@ -1238,24 +1313,41 @@ public class WatchaCheckInTask extends CheckInTask {
             if (items != null) {
                 for (int index = 0; index < items.size(); index++) {
                     JSONObject item = items.getJSONObject(index);
-                    if (item != null && !boolValue(item, "is_deleted")) {
-                        alive.add(longValue(item, "id"));
+                    if (item == null) {
+                        continue;
+                    }
+                    long id = longValue(item, "id");
+                    if (visibleReview(item)) {
+                        alive.add(id);
+                    } else if (isFoldedReview(item)) {
+                        // 折叠是站点给的直接证据，和「查不到」区别对待，见 reconcile 的说明。
+                        folded.add(id);
                     }
                 }
             }
         } catch (Exception e) {
             System.out.println("[观猹] 猹评对账失败，跳过：" + safeMessage(e.getMessage()));
+            // 对账失败时 lastFolded 保持 0，避免把上一次的计数当成这次的。
             return;
         }
-        int lost = ledger.reconcile(alive);
+        int lost = ledger.reconcile(alive, folded);
         ledger.save(new File(stateDir, LEDGER_FILE));
+        if (ledger.lastFolded() > 0) {
+            // 折叠是站点已经判了，不是我们的推断，必须单独说，否则用户会以为是接口抽风。
+            // 只报本次新增的条数：接口里那些早被记成 gone 的历史折叠不该每天再报一遍。
+            run.block.addLine("猹评对账：", String.valueOf(ledger.lastFolded()),
+                    " 条被站点折叠（累计 ", String.valueOf(ledger.strikes()), " 次）");
+        }
         if (ledger.suspect()) {
             // 不计违规，但要让人知道对账没成功——否则安全阀静默失效，看不出异常。
             run.block.addLine("猹评对账：可疑（台账里的猹评一条都没查到，更可能是接口异常，本次不计违规）");
             run.block.addLine("建议：", "确认站点上猹评是否还在；连续出现可先关掉 WATCHA_PUBLISH_REVIEW");
         }
-        if (lost > 0) {
-            run.block.addLine("猹评对账：", String.valueOf(lost), " 条不见了（累计 ", String.valueOf(ledger.strikes()), " 次）");
+        int vanished = lost - ledger.lastFolded();
+        if (vanished > 0) {
+            // 除折叠之外真查不到的，单独说一句，避免和折叠混成一个数。
+            run.block.addLine("猹评对账：另有 ", String.valueOf(vanished),
+                    " 条查不到（累计 ", String.valueOf(ledger.strikes()), " 次）");
         }
         if (ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
             String until = ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI));
@@ -1704,6 +1796,43 @@ public class WatchaCheckInTask extends CheckInTask {
         return boolValue(quest.getJSONObject("state"), "reviewed")
                 || "completed".equals(status)
                 || "claimable".equals(status);
+    }
+
+    /** 站内正常显示的猹评。折叠后站点把它改成 2，公开列表里就查不到了。 */
+    static final int REVIEW_STATUS_NORMAL = 1;
+    /** 审核后被折叠的猹评。{@code is_deleted} 仍然是 false，只有这个字段会变。 */
+    static final int REVIEW_STATUS_FOLDED = 2;
+
+    /**
+     * 这条猹评在站内还看得见吗。
+     * <p>
+     * 不能只看 {@code is_deleted}：被折叠的猹评这个字段仍是 false，只有 {@code status}
+     * 从 1 变成 2，产品页的公开列表里也查不到。2026-12-05 实测：五条 status=2 的历史猹评
+     * 全部在公开列表消失，而本地台账一条都没判出来，strikes 从上线起一直是 0——
+     * 安全阀接错了字段，等于没有。
+     * <p>
+     * 字段缺失时按「还在」处理：老版本响应没有这个字段，缺字段就判消失会把历史条目
+     * 一次性全算成违规，直接熔断 7 天。
+     */
+    static boolean visibleReview(JSONObject item) {
+        if (item == null) {
+            return false;
+        }
+        if (boolValue(item, "is_deleted")) {
+            return false;
+        }
+        if (item.get("status") == null) {
+            return true;
+        }
+        return numberValue(item, "status") != REVIEW_STATUS_FOLDED;
+    }
+
+    /** 这条猹评是否被站点明确折叠（{@code status} 变成 2，但记录还在接口里）。 */
+    static boolean isFoldedReview(JSONObject item) {
+        if (item == null || boolValue(item, "is_deleted") || item.get("status") == null) {
+            return false;
+        }
+        return numberValue(item, "status") == REVIEW_STATUS_FOLDED;
     }
 
     static boolean isClosed(String status) {

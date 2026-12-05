@@ -266,8 +266,7 @@ public class SiteStatusBuildTest {
     }
 
     @Test
-    public void 处罚记录坏掉按仍在禁言处理() throws Exception {
-        Path dir = prepare();
+    public void 处罚记录坏掉按仍在禁言处理() throws Exception {        Path dir = prepare();
         Files.write(dir.resolve("watcha-restriction.json"), "{broken".getBytes(StandardCharsets.UTF_8));
 
         SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
@@ -285,6 +284,65 @@ public class SiteStatusBuildTest {
         for (SiteStatus.Card card : status.cards()) {
             assertFalse("没记录过就不该有这张卡：" + card.title(), "站点处罚".equals(card.title()));
         }
+    }
+
+    // ==================== 站点警告（还没封，只是给了整改窗口） ====================
+
+    @Test
+    public void 警告期内看板标成停写中而不是已封禁() throws Exception {
+        Path dir = prepare();
+        writeWarning(dir, -3600, 6 * 86400);
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
+
+        assertEquals(SiteStatus.Level.WARN, status.level());
+        assertEquals("站点警告停写中", status.headline());
+        assertTrue("要说清是警告：" + status.problems(),
+                status.problems().toString().contains("站点警告"));
+        SiteStatus.Field state = fieldOf(status, "站点警告", "状态");
+        assertEquals("停写中", state.value());
+        assertEquals(SiteStatus.Level.WARN, state.level());
+    }
+
+    @Test
+    public void 警告卡与处罚卡分开显示() throws Exception {
+        // 两种情况可能同时存在（先警告、再被封）。页面上必须能分清「谁在停手」，
+        // 否则解封后看到还在停写会以为站点没放行。
+        Path dir = prepare();
+        writeWarning(dir, -3600, -60);
+        writeRestriction(dir, -3600, 86400);
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
+
+        assertEquals("警告已过期", "已结束", fieldOf(status, "站点警告", "状态").value());
+        assertEquals("处罚仍在生效", "禁言中", fieldOf(status, "站点处罚", "状态").value());
+    }
+
+    @Test
+    public void 警告过期后不再报警() throws Exception {
+        Path dir = prepare();
+        writeSession(dir);
+        writeWarning(dir, -8 * 86400, -60);
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.OK);
+
+        assertEquals(SiteStatus.Level.OK, status.level());
+        assertEquals("正常", status.headline());
+        assertEquals("已结束", fieldOf(status, "站点警告", "状态").value());
+        assertFalse("过期了不该再报警告：" + status.problems(),
+                status.problems().toString().contains("警告"));
+    }
+
+    @Test
+    public void 警告记录坏掉按仍在停写处理() throws Exception {
+        Path dir = prepare();
+        Files.write(dir.resolve("watcha-warning.json"),
+                "{broken".getBytes(StandardCharsets.UTF_8));
+
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
+
+        assertEquals("读不出来不能显示成已恢复", SiteStatus.Level.BAD, status.level());
+        assertTrue(status.problems().toString().contains("警告记录读不出来"));
     }
 
     // ==================== 锁定时长 ====================
@@ -332,6 +390,18 @@ public class SiteStatusBuildTest {
         java.time.Instant until = java.time.Instant.now().plusSeconds(untilOffsetSeconds);
         Files.write(dir.resolve("watcha-restriction.json"),
                 ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"" + since + "\",\"until\":\"" + until + "\"}")
+                        .getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 写一份站点警告记录；参数含义同 {@link #writeRestriction}。 */
+    private static void writeWarning(Path dir, long sinceOffsetSeconds, long untilOffsetSeconds)
+            throws Exception {
+        java.time.Instant since = java.time.Instant.now().plusSeconds(sinceOffsetSeconds);
+        java.time.Instant until = java.time.Instant.now().plusSeconds(untilOffsetSeconds);
+        Files.write(dir.resolve("watcha-warning.json"),
+                ("{\"source\":\"site\",\"kind\":\"warned\",\"notice_id\":\"8001\","
+                        + "\"reason\":\"疑似 AI 生成，再次违规将封禁 7 天\","
                         + "\"since\":\"" + since + "\",\"until\":\"" + until + "\"}")
                         .getBytes(StandardCharsets.UTF_8));
     }

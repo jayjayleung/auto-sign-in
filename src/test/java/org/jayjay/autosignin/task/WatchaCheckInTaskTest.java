@@ -65,6 +65,12 @@ public class WatchaCheckInTaskTest {
     private volatile int pendingPosts;
     /** 非空时，发布猹评的接口返回这条 message 和对应状态码，模拟站点处罚。 */
     private volatile String reviewRejectMessage = "";
+    /** 非空时，站内通知接口返回一条正文与它相同的警告推送。 */
+    private volatile String warningNotice = "";
+    /** 警告推送的时间，默认是线上 12-03 那条的真实时刻。 */
+    private volatile String warningCreatedAt = "2026-12-03T13:13:09.122Z";
+    private volatile int notificationStatus = 200;
+    private final AtomicInteger notificationRequests = new AtomicInteger();
     private volatile String aiMode = "ok";
     private volatile boolean postedToday;
     private volatile boolean postedYesterday;
@@ -117,6 +123,10 @@ public class WatchaCheckInTaskTest {
         postProgressLags = false;
         pendingPosts = 0;
         reviewRejectMessage = "";
+        warningNotice = "";
+        warningCreatedAt = "2026-12-03T13:13:09.122Z";
+        notificationStatus = 200;
+        notificationRequests.set(0);
         aiMode = "ok";
         reviewPosts.set(0);
         reviewRequests.set(0);
@@ -400,6 +410,231 @@ public class WatchaCheckInTaskTest {
         assertFalse(WatchaRestriction.isMuteMessage("帖子已被删除"));
         assertTrue(WatchaRestriction.isMuteMessage("你已被监猹委封禁，解封时间 2026-12-11 19:09:52"));
         assertTrue(WatchaRestriction.isMuteMessage("账号已被禁言"));
+    }
+
+    // ==================== 站内警告（提前给的、还没封的） ====================
+
+    /** 线上 12-03 21:13 收到的那条原文。 */
+    private static final String WARNING_TEXT = "系统检测到您的账号在近7天内发布了疑似 AI 生成、"
+            + "缺少真实使用体验的猹评，相关内容已被折叠。观猹致力于构建真实、专业的产品评价生态，"
+            + "期待您基于实际体验分享更具洞见和建设性的观点。如认为判定有误，请在7天内发送邮件至 "
+            + "support@watcha.cn 说明情况。再次违规，账号将被封禁7天。规范详情：docs.watcha.cn/post/review-rule/";
+
+    @Test
+    public void 警告期内不提交猹评并记下站点原文() throws Exception {
+        // 线上实况：12-03 21:13 站点警告「再犯封 7 天」，程序完全不读通知，
+        // 12-04 照常发了一条，12-05 就被封 7 天。读到警告就应该停手。
+        warningNotice = WARNING_TEXT;
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "true");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("警告期内不该发猹评", 0, reviewPosts.get());
+        assertEquals("警告期内不该发帖子", 0, discussRequests.get());
+        assertEquals("警告期内不该接任务", 0, receiveRequests.get());
+        assertEquals("签到照常", 1, checkInRequests.get());
+        assertEquals("要有提示级别，不是失败", SiteResult.RESTRICTED,
+                task.getNotificationSection().getResult());
+
+        String message = task.getMessageBlocks().toString();
+        assertTrue("要说清是站点警告：" + message, message.contains("站点警告") || message.contains("疑似 AI 生成"));
+        assertTrue("要给出停写到期日：" + message, message.contains("停写至"));
+        assertFalse("不能和已封禁混为一谈：" + message, message.contains("已被监猹委禁言"));
+
+        // 警告必须落盘：下次运行靠它跳过，而不是每天再读一次通知才想起来。
+        String saved = new String(java.nio.file.Files.readAllBytes(
+                new java.io.File(stateDir, "watcha-warning.json").toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("要记下通知 id：" + saved, saved.contains("8001"));
+        assertTrue("要记下站点原文：" + saved, saved.contains("疑似 AI 生成"));
+        // 停写期从警告发出那一刻起算 7 天，不是从读到那天起算。
+        assertTrue("要按警告时间算到期：" + saved, saved.contains("2026-12-10"));
+    }
+
+    @Test
+    public void 警告期内重跑仍然停写() throws Exception {
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-warning.json").toPath(),
+                ("{\"source\":\"site\",\"kind\":\"warned\",\"notice_id\":\"8001\","
+                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(3600) + "\","
+                        + "\"until\":\"" + java.time.Instant.now().plusSeconds(86400) + "\","
+                        + "\"reason\":\"疑似 AI 生成\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "true");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("状态文件里记着停写，就不该再提交", 0, reviewPosts.get());
+        assertEquals("也不该调 AI", 0, aiRequests.get());
+        assertEquals(SiteResult.RESTRICTED, task.getNotificationSection().getResult());
+        assertTrue(task.getMessageBlocks().toString().contains("停写至"));
+    }
+
+    @Test
+    public void 警告到期后恢复提交() throws Exception {
+        // 停写必须有终点，否则和「永久停发」没区别。
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-warning.json").toPath(),
+                ("{\"source\":\"site\",\"kind\":\"warned\",\"notice_id\":\"8001\","
+                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(8 * 86400L) + "\","
+                        + "\"until\":\"" + java.time.Instant.now().minusSeconds(86400) + "\","
+                        + "\"reason\":\"疑似 AI 生成\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("警告已过期，应当恢复发布", 1, reviewPosts.get());
+        assertEquals(SiteResult.OK, task.getNotificationSection().getResult());
+    }
+
+    @Test
+    public void 警告记录读不出来时按仍在停写处理() throws Exception {
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-warning.json").toPath(),
+                "{broken".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("记录读不出来时不该提交", 0, reviewPosts.get());
+        assertEquals(SiteResult.RESTRICTED, task.getNotificationSection().getResult());
+        // 坏文件不能被覆盖，保留现场等人处理。
+        assertEquals("{broken", new String(java.nio.file.Files.readAllBytes(
+                new java.io.File(stateDir, "watcha-warning.json").toPath()),
+                java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void 通知接口挂了不影响签到() {
+        // 通知是附加信息来源，读不到只说明今天看不到警告，不能因此把签到判失败。
+        // 用开关让已注册的通知处理器直接返 500，而不是再注册一个同路径的 context（JDK 不允许）。
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        // 这个用例验的是「通知读不到也不影响签到」，不是发布链路；
+        // 不设延迟会真的按默认 25 分钟等下去。
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        notificationStatus = 500;
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertTrue("要真的请求过通知接口", notificationRequests.get() > 0);
+        assertEquals("通知读不到不算真实异常", SiteResult.OK,
+                task.getNotificationSection().getResult());
+        assertEquals("签到照常", 1, checkInRequests.get());
+    }
+
+    @Test
+    public void 普通推送不会被误判成警告() {
+        assertFalse(WatchaWarning.isWarning("获得 30 瓜子，可前往个人主页【领取记录】Tab 查看"));
+        assertFalse(WatchaWarning.isWarning("每日产品猹评 任务已完成，可前往「任务中心」领取奖励"));
+        assertFalse(WatchaWarning.isWarning(""));
+        assertTrue(WatchaWarning.isWarning(WARNING_TEXT));
+        assertTrue(WatchaWarning.isWarning("经观猹监察委员会审核，您近期发布的内容未符合平台社区规范要求，相关内容已被折叠。"));
+    }
+
+    @Test
+    public void 折叠的猹评要算成消失() {
+        // 线上实测：被折叠的猹评 is_deleted 仍是 false，只有 status 从 1 变成 2，
+        // 产品页公开列表里也查不到。以前只判 is_deleted，strikes 从上线起一直是 0。
+        cn.hutool.json.JSONObject normal = JSONUtil.createObj().set("id", 1).set("status", 1)
+                .set("is_deleted", false);
+        cn.hutool.json.JSONObject folded = JSONUtil.createObj().set("id", 2).set("status", 2)
+                .set("is_deleted", false);
+        cn.hutool.json.JSONObject deleted = JSONUtil.createObj().set("id", 3).set("status", 1)
+                .set("is_deleted", true);
+        assertTrue("正常猹评要算活着", WatchaCheckInTask.visibleReview(normal));
+        assertFalse("折叠的猹评要算消失", WatchaCheckInTask.visibleReview(folded));
+        assertFalse("已删除的猹评要算消失", WatchaCheckInTask.visibleReview(deleted));
+        // 老响应没有 status 字段时不能判消失，否则一次升级就把历史条目全算成违规。
+        assertTrue("缺 status 字段时按还活着处理",
+                WatchaCheckInTask.visibleReview(JSONUtil.createObj().set("id", 4).set("is_deleted", false)));
+    }
+
+    @Test
+    public void 台账对账能把折叠的猹评记成违规() {
+        // 这是安全阀的核心：折叠必须能推高 strikes，否则熔断永远不会触发。
+        WatchaReviewLedger ledger = WatchaReviewLedger.load(null);
+        String old = java.time.Instant.now().minusSeconds(10 * 86400L).toString();
+        ledger.record(501, 7, old);
+        ledger.record(502, 8, old);
+        // 两条都被折叠：接口仍然返回它们，但 status=2，调用方把它们放进 folded 而不是 alive。
+        java.util.Set<Long> alive = new java.util.HashSet<Long>();
+        java.util.Set<Long> folded = new java.util.HashSet<Long>();
+        folded.add(501L);
+        folded.add(502L);
+        assertEquals("两条折叠应记成两次违规", 2, ledger.reconcile(alive, folded));
+        assertEquals(2, ledger.strikes());
+        assertTrue("够阈值就该停写", ledger.paused(java.time.LocalDate.now(
+                org.jayjay.autosignin.util.Clock.SHANGHAI)));
+    }
+
+    @Test
+    public void 全部折叠不会被当成接口异常放过() {
+        // 「一条都没命中」原本是接口异常的兜底，但全被折叠时也满足这个条件。
+        // 折叠是站点给的直接证据，不能走宽容分支，否则线上全折叠时 strikes 永远 0。
+        WatchaReviewLedger ledger = WatchaReviewLedger.load(null);
+        String old = java.time.Instant.now().minusSeconds(10 * 86400L).toString();
+        ledger.record(601, 7, old);
+        java.util.Set<Long> folded = new java.util.HashSet<Long>();
+        folded.add(601L);
+        assertEquals("折叠是直接证据，不该被存疑逻辑吃掉", 1,
+                ledger.reconcile(new java.util.HashSet<Long>(), folded));
+        assertFalse("这不是接口异常", ledger.suspect());
+    }
+
+    @Test
+    public void 空返回仍然按接口异常处理() {
+        // 保护不能因为上面的改动丢掉：接口返回 200 空列表时仍然不能判违规。
+        WatchaReviewLedger ledger = WatchaReviewLedger.load(null);
+        String old = java.time.Instant.now().minusSeconds(10 * 86400L).toString();
+        ledger.record(701, 7, old);
+        assertEquals("查不到且无折叠证据时不计违规", 0,
+                ledger.reconcile(new java.util.HashSet<Long>()));
+        assertTrue(ledger.suspect());
+    }
+
+    @Test
+    public void 已记过的折叠不会每天重复上报() {
+        // 线上实况：接口里一直有 5 条 status=2 的历史猹评，台账只记了其中 1 条。
+        // 每次都报「5 条被折叠」会让人以为今天又被折叠了五条。
+        WatchaReviewLedger ledger = WatchaReviewLedger.load(null);
+        String old = java.time.Instant.now().minusSeconds(10 * 86400L).toString();
+        ledger.record(801, 7, old);
+        java.util.Set<Long> folded = new java.util.HashSet<Long>();
+        folded.add(801L);
+        assertEquals(1, ledger.reconcile(new java.util.HashSet<Long>(), folded));
+        assertEquals("第一次要报 1 条", 1, ledger.lastFolded());
+        // 第二次对账：已经 gone 的条目不该再计一次。
+        assertEquals("已记过的不再重复计", 0, ledger.reconcile(new java.util.HashSet<Long>(), folded));
+        assertEquals("也不该重复报", 0, ledger.lastFolded());
+        assertEquals("strikes 不能重复累加", 1, ledger.strikes());
     }
 
     private void questServerFailsQuests() {
@@ -1307,7 +1542,34 @@ public class WatchaCheckInTaskTest {
         server.createContext("/search", this::handleSearch);
         server.createContext("/api/v2/users/10174946/posts", this::handleUserPosts);
         server.createContext("/api/v2/infra/external-resources/image", this::handleMirror);
+        server.createContext("/api/v2/notifications", this::handleNotifications);
         server.createContext("/site", this::handleTrialSite);
+    }
+
+    /**
+     * 站内通知。测试只关心「有没有一条警告」，所以用两个开关控制：
+     * {@link #warningNotice} 有值时返回一条正文与它相同的警告推送。
+     */
+    private void handleNotifications(HttpExchange exchange) throws IOException {
+        readBody(exchange);
+        notificationRequests.incrementAndGet();
+        if (notificationStatus != 200) {
+            json(exchange, notificationStatus,
+                    "{\"statusCode\":" + notificationStatus + ",\"message\":\"通知服务暂不可用\"}");
+            return;
+        }
+        JSONArray items = new JSONArray();
+        if (!warningNotice.isEmpty()) {
+            items.add(JSONUtil.createObj()
+                    .set("id", 8001)
+                    .set("create_at", warningCreatedAt)
+                    .set("category", "push")
+                    .set("data", JSONUtil.createObj().set("content", warningNotice)));
+        }
+        json(exchange, 200, JSONUtil.createObj()
+                .set("statusCode", 200)
+                .set("data", JSONUtil.createObj().set("items", items))
+                .toString());
     }
 
     private Map<String, String> account() {
