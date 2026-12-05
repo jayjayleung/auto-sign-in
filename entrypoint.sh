@@ -54,12 +54,15 @@ LOG_DIR=/app/state/logs
 {
   echo "SHELL=/bin/bash"
   echo "TZ=${TZ:-Asia/Shanghai}"
-  echo "$CRON_SCHEDULE root mkdir -p $LOG_DIR && . $ENV_FILE && java -jar /app/app.jar 2>&1 | tee -a $LOG_DIR/\$(date +\\%F).log >> /proc/1/fd/1; echo \"[\$(date)] running finished...\" >> /proc/1/fd/1"
+  # cd /app 不能省：jvppeteer 按 user.dir 找浏览器目录（/.local-browser 或 $PWD/.local-browser），
+  # 而 cron 的默认工作目录是 /root，那里没有挂载的浏览器。
+  # 少了这一步会导致每天重新下载 176MB 到容器临时层，下载期间启动超时 → 一直回退 HTTP。
+  echo "$CRON_SCHEDULE root cd /app && mkdir -p $LOG_DIR && . $ENV_FILE && java -jar /app/app.jar 2>&1 | tee -a $LOG_DIR/\$(date +\\%F).log >> /proc/1/fd/1; echo \"[\$(date)] running finished...\" >> /proc/1/fd/1"
   if [ "$STALE_CHECK_SCHEDULE" != "off" ]; then
-    echo "$STALE_CHECK_SCHEDULE root mkdir -p $LOG_DIR && . $ENV_FILE && java -cp /app/app.jar org.jayjay.autosignin.StaleRunCheck 2>&1 | tee -a $LOG_DIR/\$(date +\\%F).log >> /proc/1/fd/1"
+    echo "$STALE_CHECK_SCHEDULE root cd /app && mkdir -p $LOG_DIR && . $ENV_FILE && java -cp /app/app.jar org.jayjay.autosignin.StaleRunCheck 2>&1 | tee -a $LOG_DIR/\$(date +\\%F).log >> /proc/1/fd/1"
   fi
   if [ "$SIEMENS_LOCK_PROBE_SCHEDULE" != "off" ]; then
-    echo "$SIEMENS_LOCK_PROBE_SCHEDULE root mkdir -p $LOG_DIR && . $ENV_FILE && java -cp /app/app.jar org.jayjay.autosignin.task.SiemensLockProbe 2>&1 | tee -a $LOG_DIR/\$(date +\\%F).log >> /proc/1/fd/1"
+    echo "$SIEMENS_LOCK_PROBE_SCHEDULE root cd /app && mkdir -p $LOG_DIR && . $ENV_FILE && java -cp /app/app.jar org.jayjay.autosignin.task.SiemensLockProbe 2>&1 | tee -a $LOG_DIR/\$(date +\\%F).log >> /proc/1/fd/1"
   fi
 } > /etc/cron.d/auto-sign-in
 chmod 0644 /etc/cron.d/auto-sign-in

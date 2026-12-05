@@ -78,6 +78,43 @@ final class WatchaBrowserTransport implements AutoCloseable {
     }
 
     /**
+     * 浏览器状态目录的根。
+     * <p>
+     * jvppeteer 默认按 {@code user.dir} 找浏览器（{@code $PWD/.local-browser}），而 cron 的默认工作目录
+     * 是 {@code /root}，那里没有挂载点：表现为每天重新下载 176MB 到容器临时层，下载期间启动超时，
+     * 一整天都回退 HTTP。容器里把这个目录钉死在挂载点上，本地运行时才回落到工作目录。
+     */
+    private static final String BROWSER_ROOT = "/app/.local-browser";
+
+    /** 容器里挂载点存在就用它，否则用调用方给的工作目录。 */
+    static File browserRoot() {
+        File mounted = new File(BROWSER_ROOT);
+        return mounted.isDirectory() ? mounted : new File(System.getProperty("user.dir", "."));
+    }
+
+    /**
+     * 在根目录下找已经下载好的 chrome 可执行文件；没有返回 null。
+     * <p>
+     * 按目录名倒序试（版本号越大越新），不写死某个 revision：升级依赖后旧目录还在，
+     * 写死会让它一直去找一个已经不存在的版本。
+     */
+    static File findDownloadedChrome() {
+        File root = browserRoot();
+        File[] dirs = root.listFiles((dir, name) -> name.startsWith("linux64-"));
+        if (dirs == null) {
+            return null;
+        }
+        java.util.Arrays.sort(dirs, (left, right) -> right.getName().compareTo(left.getName()));
+        for (File dir : dirs) {
+            File chrome = new File(dir, "chrome-linux64/chrome");
+            if (chrome.isFile() && chrome.canExecute()) {
+                return chrome;
+            }
+        }
+        return null;
+    }
+
+    /**
      * @param userDataDir 持久化的浏览器资料目录。传了以后 cookie、localStorage、浏览历史都留着，
      *                    下次运行还是同一个浏览器身份，不用每天重新登录。
      */
@@ -98,14 +135,30 @@ final class WatchaBrowserTransport implements AutoCloseable {
                 .headless(true)
                 .protocol(Protocol.CDP)
                 .product(Product.Chrome)
+                .executablePath(executablePathOrNull())
                 .build();
         Browser browser;
         try {
             browser = Puppeteer.launch(options);
         } catch (Exception e) {
-            // 第一次跑没有浏览器，下载一次再启动
+            // 真的一个都没有才下载。下载目标要显式指定到挂载点，
+            // 否则又落回 $PWD（cron 下是 /root），重建容器就丢。
             RevisionInfo info = Puppeteer.downloadBrowser();
             System.out.println("[观猹] 已下载浏览器：" + info);
+            File downloaded = findDownloadedChrome();
+            if (downloaded == null) {
+                // 下载成功但路径还是对不上：如实抛出，让上层回退 HTTP 并留下可排查的日志。
+                throw new IllegalStateException("浏览器下载后仍未找到可执行文件，root=" + browserRoot(), e);
+            }
+            options = LaunchOptions.builder()
+                    .args(args)
+                    .userDataDir(StrUtil.isBlank(userDataDir) ? null : userDataDir)
+                    .defaultViewport(new Viewport(1440, 900))
+                    .headless(true)
+                    .protocol(Protocol.CDP)
+                    .product(Product.Chrome)
+                    .executablePath(downloaded.getAbsolutePath())
+                    .build();
             browser = Puppeteer.launch(options);
         }
         Page page = browser.newPage();
@@ -366,7 +419,18 @@ final class WatchaBrowserTransport implements AutoCloseable {
         return script.toString();
     }
 
-    /** 把无头标记换成普通 Chrome，其余保持引擎原样。 */
+    /** 已下载的浏览器路径；没有返回 null，交给 jvppeteer 自己找（本地开发时它会下载到工作目录）。 */
+    private static String executablePathOrNull() {
+        File chrome = findDownloadedChrome();
+        if (chrome != null) {
+            return chrome.getAbsolutePath();
+        }
+        return null;
+    }
+
+    /**
+     * 把无头标记换成普通 Chrome，其余保持引擎原样。
+     */
     static String normalizeUserAgent(String real) {
         String value = StrUtil.blankToDefault(real, CheckInTask.userAgent);
         String ua = value.replace("HeadlessChrome", "Chrome").trim();
