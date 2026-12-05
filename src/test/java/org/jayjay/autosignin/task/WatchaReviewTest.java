@@ -94,8 +94,47 @@ public class WatchaReviewTest {
     }
 
     @Test
-    public void rejectsMissingHeadingWhenPlanWantsOne() {
+    public void rejectsStanceEnding() {
+        // 线上被折叠的 5 条猹评，5 条都是「表态去留」收尾。这里直接用它们的真实结尾验证拦截。
+        String[][] folded = {
+                {"11-07 photoo", "等借一个来了再说，要是真能不联网就把数据都锁死，那对隐私敏感的人确实算个好消息。"},
+                {"11-21 摸摸鱼", "看完我把通知关掉一半，这两天下午确实安静不少。它不催我变得多高效，只让我知道自己什么时候在走神，这点挺合我胃口。"},
+                {"11-22 PandaWiki", "整体我还是愿意接着用，编辑和导出 word 都顺，就是 AI 那块得先喂饱它。"},
+                {"11-25 Macaron", "不过之后到点确实会推，省得我记，我还会继续用。"},
+                {"12-03 Flow", "这种改法让我觉得它是在跟我一起做片子，而不是让我在一堆半成品里扒拉，所以愿意接着用。"},
+        };
+        for (String[] sample : folded) {
+            WatchaReviewPlan plan = planWithParagraphs(1);
+            List<String> paragraphs = Arrays.asList(sample[1]);
+            String failure = WatchaAiCopywriter.rejectReview(paragraphs, "标题", SOURCE, ANCHORS, plan);
+            assertNotNull("这条应当被拦下（" + sample[0] + "）：" + sample[1], failure);
+            assertTrue("拦的原因要说清是结尾表态（" + sample[0] + "）：" + failure,
+                    failure.contains("结尾") || failure.contains("篇幅") || failure.contains("产品材料"));
+        }
+    }
+
+    @Test
+    public void acceptsEndingThatStopsOnConcreteResult() {
+        // 停在具体结果上的收尾不该被误伤——这是真人最常见的写法。
         for (long seed = 0; seed < 20000; seed++) {
+            WatchaReviewPlan plan = WatchaReviewPlan.plan(seed, 0, 0);
+            if (plan.skip || plan.paragraphs != 1) {
+                continue;
+            }
+            StringBuilder text = new StringBuilder("我用可灵把那段口播剪完了，字幕对得上");
+            while (text.length() < plan.targetChars) {
+                text.append("，转场我手动换了两次才顺眼");
+            }
+            String paragraph = text.substring(0, Math.min(text.length(), plan.maxChars() - 1));
+            assertNull("停在具体结果上不该被拦：" + paragraph,
+                    WatchaAiCopywriter.rejectReview(Arrays.asList(paragraph), "标题", SOURCE, ANCHORS, plan));
+            return;
+        }
+        throw new IllegalStateException("找不到单段计划");
+    }
+
+    @Test
+    public void rejectsMissingHeadingWhenPlanWantsOne() {        for (long seed = 0; seed < 20000; seed++) {
             WatchaReviewPlan plan = WatchaReviewPlan.plan(seed, 0, 0);
             if (plan.skip || !plan.heading) {
                 continue;
