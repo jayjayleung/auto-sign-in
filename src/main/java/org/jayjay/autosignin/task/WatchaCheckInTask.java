@@ -500,19 +500,34 @@ public class WatchaCheckInTask extends CheckInTask {
     private void addMuteMessage(MessageBlock block) {
         String until = restriction.untilText();
         if (restriction.unreadable()) {
-            block.addLine("今日猹评：已按禁言处理（处罚记录读取失败，无法确认解封时间）");
+            block.addLine("今日猹评：已停写（解封时间未知）");
+            block.addLine("原因：", "站点处罚记录读取失败，按仍在禁言处理");
             block.addLine("建议：", "人工看一眼账号；确认后删除 state/auto-sign-in/watcha-restriction.json");
+            addStopScope(block);
             return;
         }
+        block.addLine("今日猹评：已被监猹委禁言（站点处罚，非故障）");
         if (StrUtil.isBlank(until)) {
-            block.addLine("今日猹评：已被监猹委禁言（站点未给解封时间，24 小时后重试）");
+            // 站点没给期限时原文是唯一线索，必须留着；给了期限就不再重复一遍同一句话。
+            block.addLine("停写至：", "24 小时后重试（站点未给解封时间）");
+            if (StrUtil.isNotBlank(restriction.reason())) {
+                block.addLine("站点原文：", restriction.reason());
+            }
         } else {
-            block.addLine("今日猹评：已被监猹委禁言至 ", until, "（站点处罚，非故障）");
+            block.addLine("停写至：", until, "（站点给的解封时间，到期自动恢复）");
         }
-        if (StrUtil.isNotBlank(restriction.reason())) {
-            block.addLine("站点原文：", restriction.reason());
-        }
-        block.addLine("说明：", "签到与领奖照常，禁言期内不提交猹评、回评和帖子");
+        addStopScope(block);
+    }
+
+    /**
+     * 停写期的范围说明。
+     * <p>
+     * 不写「签到与领奖照常」——那读起来像一句保证，领奖真的失败时就和后面如实上报的
+     * 「领取奖励：未完成」自相矛盾。这里只陈述范围，「不受影响」是说不受这笔处罚限制，
+     * 结果由 {@link #claimQuietly} 单独报。
+     */
+    private void addStopScope(MessageBlock block) {
+        block.addLine("范围：", "猹评、回评、帖子；签到与领奖不受影响");
     }
 
     /** 记录站点处罚并落盘；同一段文案不会重复记。 */
@@ -568,24 +583,35 @@ public class WatchaCheckInTask extends CheckInTask {
      */
     private void addWarningMessage(MessageBlock block) {
         if (warning.unreadable()) {
-            block.addLine("今日猹评：已按警告处理（警告记录读取失败，无法确认停写到哪天）");
+            block.addLine("今日猹评：已停写（停写截止时间未知）");
+            block.addLine("原因：", "站点警告记录读取失败，按仍在整改期处理");
             block.addLine("建议：", "人工看一眼账号；确认后删除 state/auto-sign-in/watcha-warning.json");
+            addStopScope(block);
             return;
         }
-        block.addLine("今日猹评：已停写（站点警告：内容被判疑似 AI 生成并折叠）");
+        block.addLine("今日猹评：已停写（站点警告，非故障）");
         block.addLine("停写至：", warning.untilText(), "（站点给的 7 天整改窗口，到期自动恢复）");
+        block.addLine("原因：", "内容被判疑似 AI 生成并折叠");
         if (StrUtil.isNotBlank(warning.reason())) {
             block.addLine("站点原文：", warning.reason());
         }
-        block.addLine("说明：", "签到与领奖照常，警告期内不提交猹评、回评和帖子");
+        addStopScope(block);
     }
 
-    /** 领奖失败不能反过来把签到判成失败，也不能盖掉禁言提示，所以单独吞掉异常。 */
+    /**
+     * 领奖失败不能反过来把签到判成失败，也不能盖掉禁言提示，所以单独吞掉异常。
+     * <p>
+     * 但「吞掉」不等于「不说」：以前只打一行控制台日志，推送里仍写着「签到与领奖照常」，
+     * 领奖真失败时用户看不到。现在如实写进通知，让人知道今天这笔奖励没到手。
+     */
     private void claimQuietly(String token, QuestRun run) {
         try {
             claimWithRetry(token, run);
         } catch (Exception e) {
-            System.out.println("[观猹] 领取奖励失败（不影响签到）：" + safeMessage(e.getMessage()));
+            String error = safeMessage(e.getMessage());
+            System.out.println("[观猹] 领取奖励失败（不影响签到）：" + error);
+            run.block.addLine("领取奖励：未完成");
+            run.block.addLine("原因：", error);
         }
     }
 
@@ -675,7 +701,7 @@ public class WatchaCheckInTask extends CheckInTask {
             if (isCaptcha(e)) {
                 throw e;
             }
-            run.block.addLine("补领奖励失败");
+            run.block.addLine("补领奖励：未完成");
             run.block.addLine("原因：", safeMessage(e.getMessage()));
             return;
         }
@@ -793,7 +819,7 @@ public class WatchaCheckInTask extends CheckInTask {
     private void remindReview(JSONObject items, String token, QuestRun run) {
         JSONObject daily = items.getJSONObject("daily.product_review");
         if (daily == null || isClosed(daily.getStr("status"))) {
-            run.block.addLine("今日猹评：任务暂不可用");
+            run.block.addLine("今日猹评：任务暂不可用（非故障）");
             return;
         }
         if (reviewFinished(daily)) {
@@ -801,15 +827,16 @@ public class WatchaCheckInTask extends CheckInTask {
             JSONObject weekly = items.getJSONObject("weekly.review");
             if (weekly != null) {
                 int weeklyCount = numberValue(weekly.getJSONObject("state"), "count");
-                run.block.addLine("本周猹评：" + weeklyCount + "/" + WEEKLY_TIERS
-                        + (weeklyCount >= WEEKLY_TIERS ? "（已完成）" : "（今日已完成，周任务还差 "
-                        + (WEEKLY_TIERS - weeklyCount) + " 条）"));
+                run.block.addLine("本周进度：", weeklyCount + "/" + WEEKLY_TIERS,
+                        weeklyCount >= WEEKLY_TIERS ? "（已完成）" : "（周任务还差 "
+                                + (WEEKLY_TIERS - weeklyCount) + " 条）");
             }
             return;
         }
         Set<Integer> ids = recommendedIds(daily);
         if (ids.isEmpty()) {
-            run.block.addLine("今日猹评：到任务中心查看推荐 ", baseUrl, "/quest");
+            run.block.addLine("今日猹评：到任务中心查看推荐");
+            run.block.addLine("入口：", baseUrl, "/quest");
             return;
         }
         run.block.addLine("今日猹评：体验后可在产品页填写");
@@ -835,7 +862,7 @@ public class WatchaCheckInTask extends CheckInTask {
     private void publishReview(JSONObject items, String token, QuestRun run) {
         JSONObject daily = items.getJSONObject("daily.product_review");
         if (daily == null || isClosed(daily.getStr("status"))) {
-            run.block.addLine("今日猹评：任务暂不可用");
+            run.block.addLine("今日猹评：任务暂不可用（非故障）");
             return;
         }
         if (reviewFinished(daily)) {
@@ -843,15 +870,17 @@ public class WatchaCheckInTask extends CheckInTask {
             return;
         }
         if (ledger.unreadable()) {
-            run.block.addLine("今日猹评：已自动停写（台账文件读取失败，无法核对已发猹评）");
+            run.block.addLine("今日猹评：已停写（台账安全阀，非故障）");
+            run.block.addLine("原因：", "猹评台账读取失败，无法核对已发的猹评还在不在");
             run.block.addLine("建议：", "人工看一眼账号，确认后删除 state/watcha-review-ledger.json 再恢复");
             return;
         }
         if (ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
             String until = ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI));
-            run.block.addLine("今日猹评：已自动停写（累计 " + ledger.strikes() + " 条不见了）");
+            run.block.addLine("今日猹评：已自动停写（台账安全阀，非故障）");
+            run.block.addLine("原因：", "回查发现 " + ledger.strikes() + " 条已发猹评消失或被折叠");
             if (until != null) {
-                run.block.addLine("恢复时间：", until, "（从第一次达到阈值起算满 7 天，到期自动恢复）");
+                run.block.addLine("停写至：", until, "（从第一次达到阈值起算满 7 天，到期自动恢复）");
             }
             run.block.addLine("建议：", "人工看一眼账号；确认没问题可删除 state/watcha-review-ledger.json 立即恢复");
             return;
@@ -864,7 +893,8 @@ public class WatchaCheckInTask extends CheckInTask {
         if (!forced && !WatchaReviewPlan.activeOn(today.toEpochDay(), quietWeekRate(), accountWeekSeed())) {
             WatchaReviewPlan.Rhythm rhythm = WatchaReviewPlan.rhythmOn(today.toEpochDay(),
                     quietWeekRate(), accountWeekSeed());
-            run.block.addLine("今日猹评：今天不写（" + rhythm.describe() + "，非故障）");
+            run.block.addLine("今日猹评：今天不写（非故障）");
+            run.block.addLine("原因：", "节奏模型排的空档，" + rhythm.describe());
             LocalDate next = WatchaReviewPlan.nextActiveDay(today, quietWeekRate(), accountWeekSeed());
             if (next != null) {
                 run.block.addLine("下次猹评：", next.toString());
@@ -875,9 +905,12 @@ public class WatchaCheckInTask extends CheckInTask {
         ReviewTarget picked = pickReviewTarget(token, recommended, run);
         if (picked == null) {
             // 「没有推荐位」和「推荐位都评过」是两回事，分开说，否则永远看不出到底是哪种情况。
-            run.block.addLine(recommended.isEmpty()
-                    ? "今日猹评：今天没有推荐产品（任务中心未给出推荐位）"
-                    : "今日猹评：推荐产品都已评过");
+            if (recommended.isEmpty()) {
+                run.block.addLine("今日猹评：今天没有推荐产品");
+                run.block.addLine("原因：", "任务中心未给出推荐位（不是已经评过）");
+            } else {
+                run.block.addLine("今日猹评：推荐产品都已评过");
+            }
             return;
         }
         LoadedProduct target = picked.product;
@@ -889,12 +922,13 @@ public class WatchaCheckInTask extends CheckInTask {
                         intOption(REVIEW_DELAY_KEY, 25), persona, accountWeekSeed());
         if (plan.skip) {
             // 走到这里说明强制开关和节奏判定有分歧，兜住而不是静默发出去。
-            run.block.addLine("今日猹评：今天不写（按节奏模型跳过，非故障）");
+            run.block.addLine("今日猹评：今天不写（非故障）");
+            run.block.addLine("原因：", "按节奏模型跳过，强制开关与节奏判定不一致");
             System.out.println("[观猹] 今日猹评跳过");
             return;
         }
         if (!picked.fromQuest) {
-            run.block.addLine("今日猹评：目标不是当日推荐位（今日奖励不领）");
+            run.block.addLine("说明：", "目标不是当日推荐位产品，今天的任务奖励不领");
         }
         System.out.println("[观猹] 猹评计划：" + plan + "，产品 " + sanitize(target.name));
         TrialCapture trial = captureTrial(target);
@@ -918,12 +952,16 @@ public class WatchaCheckInTask extends CheckInTask {
                 .set("append", false);
         if (optionEnabled(REVIEW_DRY_RUN_KEY, run.block)) {
             System.out.println("[观猹] 试运行，不提交：" + body);
-            run.block.addLine("今日猹评：试运行未提交 ", sanitize(target.name), "（", plan.toString(), "）");
+            run.block.addLine("今日猹评：试运行，未提交");
+            run.block.addLine("目标：", sanitize(target.name));
+            run.block.addLine("形状：", plan.toString());
             return;
         }
         submitReview(token, target, body, plan, run);
         run.trialSummary = trial.record.ok ? trial.record.summary : "";
-        run.block.addLine("今日猹评：已发布 ", sanitize(target.name), "（", plan.toString(), "）");
+        run.block.addLine("今日猹评：已发布");
+        run.block.addLine("目标：", sanitize(target.name));
+        run.block.addLine("形状：", plan.toString());
         System.out.println("[观猹] 已发布猹评：" + sanitize(target.name) + "（" + plan + "）");
     }
 
@@ -1079,7 +1117,8 @@ public class WatchaCheckInTask extends CheckInTask {
         awaitReviewDelay(intOption(REPLY_DELAY_KEY, 8));
         if (optionEnabled(REVIEW_DRY_RUN_KEY, run.block)) {
             System.out.println("[观猹] 回评试运行，不提交：" + draft.paragraphs.get(0));
-            run.block.addLine("回评：试运行未提交 ", sanitize(target.author));
+            run.block.addLine("回评：试运行，未提交");
+            run.block.addLine("目标：", sanitize(target.author), " 的猹评");
             return;
         }
         // 服务端存的回复正文是 doc 的 JSON 字符串，和猹评接口收对象不同
@@ -1087,7 +1126,8 @@ public class WatchaCheckInTask extends CheckInTask {
         JSONObject body = JSONUtil.createObj().set("content", content).set("images", "");
         postData("/api/v2/reviews/" + target.id + "/replies", body, token,
                 "/products/" + productId, "回复猹评");
-        run.block.addLine("回评：已回复 ", sanitize(target.author), " 的猹评");
+        run.block.addLine("回评：已回复");
+        run.block.addLine("目标：", sanitize(target.author), " 的猹评");
         System.out.println("[观猹] 已回评：" + sanitize(target.author) + " - " + draft.paragraphs.get(0));
     }
 
@@ -1301,7 +1341,7 @@ public class WatchaCheckInTask extends CheckInTask {
         boolean resumed = ledger.expireIfDue(LocalDate.now(Clock.SHANGHAI));
         if (resumed) {
             ledger.save(new File(stateDir, LEDGER_FILE));
-            run.block.addLine("猹评停写：", "已满 7 天，从今天起恢复发布");
+            run.block.addLine("猹评台账：", "停写已满 7 天，从今天起恢复发布");
         }
         if (ledger.publishedCount() == 0) {
             return;
@@ -1342,23 +1382,24 @@ public class WatchaCheckInTask extends CheckInTask {
         if (ledger.lastFolded() > 0) {
             // 折叠是站点已经判了，不是我们的推断，必须单独说，否则用户会以为是接口抽风。
             // 只报本次新增的条数：接口里那些早被记成 gone 的历史折叠不该每天再报一遍。
-            run.block.addLine("猹评对账：", String.valueOf(ledger.lastFolded()),
-                    " 条被站点折叠（累计 ", String.valueOf(ledger.strikes()), " 次）");
+            run.block.addLine("猹评台账：", "本次新增 " + ledger.lastFolded()
+                    + " 条被站点折叠（累计 " + ledger.strikes() + " 次）");
         }
         if (ledger.suspect()) {
             // 不计违规，但要让人知道对账没成功——否则安全阀静默失效，看不出异常。
-            run.block.addLine("猹评对账：可疑（台账里的猹评一条都没查到，更可能是接口异常，本次不计违规）");
+            run.block.addLine("猹评台账：可疑（一条都没查到，更可能是接口异常，本次不计违规）");
             run.block.addLine("建议：", "确认站点上猹评是否还在；连续出现可先关掉 WATCHA_PUBLISH_REVIEW");
         }
         int vanished = lost - ledger.lastFolded();
         if (vanished > 0) {
             // 除折叠之外真查不到的，单独说一句，避免和折叠混成一个数。
-            run.block.addLine("猹评对账：另有 ", String.valueOf(vanished),
-                    " 条查不到（累计 ", String.valueOf(ledger.strikes()), " 次）");
+            run.block.addLine("猹评台账：另有 " + vanished
+                    + " 条查不到（累计 " + ledger.strikes() + " 次）");
         }
         if (ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
             String until = ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI));
-            run.block.addLine("已自动停写猹评", until == null ? "" : "，预计 " + until + " 恢复");
+            run.block.addLine("猹评台账：已达停写阈值"
+                    + (until == null ? "" : "，预计 " + until + " 恢复"));
         }
     }
 
@@ -1583,13 +1624,15 @@ public class WatchaCheckInTask extends CheckInTask {
         // 只看 count < 3 会让配额 2 的周也发到 3 篇，所以两个上限取小。
         int budget = forced ? WEEKLY_TIERS : Math.min(WEEKLY_TIERS, rhythm.quota);
         if (!forced && count >= budget) {
-            run.block.addLine("本周帖子：已写满（" + count + "/" + budget + "，节奏只排了 "
-                    + rhythm.quota + " 篇）");
+            run.block.addLine("本周帖子：本周已写满（非故障）");
+            run.block.addLine("原因：", "已完成 " + count + "/" + WEEKLY_TIERS
+                    + "，本周节奏只排了 " + rhythm.quota + " 篇");
             return;
         }
         if (!forced && !rhythm.today) {
-            run.block.addLine("本周帖子：今天不写（" + rhythm.describe() + "，非故障，已完成 "
-                    + count + "/" + WEEKLY_TIERS + "）");
+            run.block.addLine("本周帖子：今天不写（非故障）");
+            run.block.addLine("原因：", "节奏模型排的空档，" + rhythm.describe()
+                    + "，本周已完成 " + count + "/" + WEEKLY_TIERS);
             System.out.println("[观猹] 今日发帖跳过（节奏模型：" + rhythm.describe() + "）");
             return;
         }
@@ -1613,7 +1656,8 @@ public class WatchaCheckInTask extends CheckInTask {
             String createdAt = post == null ? null : post.getStr("create_at");
             if (createdAt != null && sameDayShanghai(createdAt, today)) {
                 System.out.println("[观猹] 今日已发过帖子：" + sanitize(StrUtil.nullToEmpty(post.getStr("title"))));
-                run.block.addLine("本周帖子：今日已发过（本周 " + count + "/" + WEEKLY_TIERS + "）");
+                run.block.addLine("本周帖子：今日已发过（非故障）");
+                run.block.addLine("本周进度：", count + "/" + WEEKLY_TIERS);
                 return;
             }
         }
@@ -1642,7 +1686,7 @@ public class WatchaCheckInTask extends CheckInTask {
         if (target == null) {
             run.block.addLine("本周帖子：已跳过");
             run.block.addLine("原因：", ids.isEmpty() ? "没有今日推荐"
-                    : skippedForRepeat ? "今日推荐产品最近已经发过帖" : "推荐产品介绍太短");
+                    : skippedForRepeat ? "今日推荐产品最近已经发过帖" : "推荐产品介绍太短，写不出有依据的内容");
             return;
         }
         pause.betweenActions();
@@ -1663,7 +1707,8 @@ public class WatchaCheckInTask extends CheckInTask {
                 .body(body.toString())
                 .execute(), "发布帖子");
         run.published = true;
-        run.block.addLine("本周帖子：已发布 ", sanitize(draft.title));
+        run.block.addLine("本周帖子：已发布（" + (count + 1) + "/" + WEEKLY_TIERS + "）");
+        run.block.addLine("标题：", sanitize(draft.title));
         System.out.println("[观猹] 已发布帖子：" + sanitize(draft.title));
     }
 

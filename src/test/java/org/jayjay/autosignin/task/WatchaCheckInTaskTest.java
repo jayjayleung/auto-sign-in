@@ -66,6 +66,14 @@ public class WatchaCheckInTaskTest {
     private volatile int pendingPosts;
     /** 非空时，发布猹评的接口返回这条 message 和对应状态码，模拟站点处罚。 */
     private volatile String reviewRejectMessage = "";
+    /** 领奖接口是否一律返 500，用来验证「领奖失败要如实写进通知」。 */
+    private volatile boolean claimFails;
+    /** 第几次之后的任务进度读取开始失败（0 表示不失败）。 */
+    private volatile int questFetchFailAfter;
+    /** 产品页是否有别人写的猹评，用来走通「偶发回评」。 */
+    private volatile boolean replyTargetExists;
+    private final AtomicInteger replyPosts = new AtomicInteger();
+    private final AtomicReference<String> replyBody = new AtomicReference<>();
     /** 非空时，站内通知接口返回一条正文与它相同的警告推送。 */
     private volatile String warningNotice = "";
     /** 警告推送的时间，默认是线上 12-03 那条的真实时刻。 */
@@ -124,6 +132,11 @@ public class WatchaCheckInTaskTest {
         postProgressLags = false;
         pendingPosts = 0;
         reviewRejectMessage = "";
+        claimFails = false;
+        questFetchFailAfter = 0;
+        replyTargetExists = false;
+        replyPosts.set(0);
+        replyBody.set(null);
         warningNotice = "";
         warningCreatedAt = "2026-12-03T13:13:09.122Z";
         notificationStatus = 200;
@@ -312,9 +325,11 @@ public class WatchaCheckInTaskTest {
         assertEquals("签到本身成功，不该判成失败", SiteResult.RESTRICTED,
                 task.getNotificationSection().getResult());
         String message = task.getMessageBlocks().toString();
-        assertTrue("要说清是站点禁言：" + message, message.contains("已被监猹委禁言至 2026-12-11 19:09"));
+        assertTrue("要说清是站点禁言：" + message, message.contains("已被监猹委禁言"));
+        assertTrue("要给出解封时间：" + message, message.contains("停写至：2026-12-11 19:09"));
         assertTrue("要标明不是故障：" + message, message.contains("非故障"));
         assertFalse("不能和台账熔断说成同一件事：" + message, message.contains("已自动停写"));
+        assertFalse("不能承诺领奖一定成功：" + message, message.contains("签到与领奖照常"));
         // 处罚记录必须落盘：下次运行要靠它跳过，而不是每天再撞一次门。
         String saved = new String(java.nio.file.Files.readAllBytes(
                 new java.io.File(stateDir, "watcha-restriction.json").toPath()),
@@ -349,7 +364,85 @@ public class WatchaCheckInTaskTest {
         assertEquals("禁言期不该接任务", 0, receiveRequests.get());
         assertEquals("签到照常", 1, checkInRequests.get());
         assertEquals(SiteResult.RESTRICTED, task.getNotificationSection().getResult());
-        assertTrue(task.getMessageBlocks().toString().contains("已被监猹委禁言至"));
+        assertTrue(task.getMessageBlocks().toString().contains("已被监猹委禁言"));
+    }
+
+    @Test
+    public void 禁言期领奖失败要如实写进通知() throws Exception {
+        // 「范围：签到与领奖不受影响」说的是不受这笔处罚限制，不是保证领奖一定成功。
+        // 领奖失败必须写进推送，否则用户看到的永远是「一切正常」。
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
+                ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(3600) + "\","
+                        + "\"until\":\"" + java.time.Instant.now().plusSeconds(86400) + "\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        product7Reviewed = true;
+        claimFails = true;
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        String message = task.getMessageBlocks().toString();
+        assertTrue("禁言提示要在：" + message, message.contains("已被监猹委禁言"));
+        assertTrue("领奖失败要写进通知：" + message, message.contains("领取奖励失败：每日产品猹评"));
+        assertTrue("要给出原因：" + message, message.contains("领奖服务暂不可用"));
+        assertEquals("领奖失败不该把签到判成失败", SiteResult.RESTRICTED,
+                task.getNotificationSection().getResult());
+    }
+
+    @Test
+    public void 禁言期读不到任务进度也要说出来() throws Exception {
+        // claimQuietly 的 catch 以前只打一行控制台日志，推送里看不出领奖没跑。
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
+                ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(3600) + "\","
+                        + "\"until\":\"" + java.time.Instant.now().plusSeconds(86400) + "\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        // completeQuests 里已经读过一次进度，从第二次开始失败。
+        questFetchFailAfter = 1;
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        String message = task.getMessageBlocks().toString();
+        assertTrue("领奖没跑成要说出来：" + message, message.contains("领取奖励：未完成"));
+        assertTrue("要给出原因：" + message, message.contains("任务进度暂不可用"));
+    }
+
+    @Test
+    public void 回评文案是结论加目标两行() throws Exception {
+        // 回评分支此前完全没有测试覆盖。文案改成「结论 + 目标」两行，
+        // 与猹评的「已发布 / 目标 / 形状」保持同一骨架。
+        replyTargetExists = true;
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+        environment.put("WATCHA_REPLY_REVIEW", "true");
+        environment.put("WATCHA_REPLY_RATE", "1");
+        // 回评有自己的随机延后（默认 8 分钟），不归零会让测试真的等下去。
+        environment.put("WATCHA_REPLY_DELAY_MINUTES", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("应当真的回了一条", 1, replyPosts.get());
+        String message = task.getMessageBlocks().toString();
+        assertTrue("结论行要单独一行：" + message, message.contains("回评：已回复\n"));
+        assertTrue("目标要另起一行：" + message, message.contains("目标：路人甲 的猹评"));
+        assertFalse("不该再把目标塞进结论行：" + message, message.contains("回评：已回复 路人甲"));
     }
 
     @Test
@@ -861,7 +954,8 @@ public class WatchaCheckInTaskTest {
         String quest = task.getMessageBlocks().get(1).toString();
         assertTrue(quest.contains("切问 " + baseUrl + "/products/7"));
         assertTrue(quest.contains("时者 " + baseUrl + "/products/8"));
-        assertTrue(quest.contains("本周帖子：已发布 " + POST_TITLE));
+        assertTrue(quest.contains("本周帖子：已发布（1/3）"));
+        assertTrue(quest.contains("标题：" + POST_TITLE));
         assertTrue(quest.endsWith("本次获得瓜子：23"));
     }
 
@@ -1280,7 +1374,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, aiRequests.get());
         assertEquals(0, reviewRequests.get());
         assertEquals(0, discussRequests.get());
-        assertEquals("今日猹评：今日已完成\n本周猹评：1/3（今日已完成，周任务还差 2 条）\n本周帖子：已完成 3/3",
+        assertEquals("今日猹评：今日已完成\n本周进度：1/3（周任务还差 2 条）\n本周帖子：已完成 3/3",
                 task.getMessageBlocks().get(1).toString());
     }
 
@@ -1295,7 +1389,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, reviewRequests.get());
         String message = task.getMessageBlocks().get(1).toString();
         assertTrue(message.contains("切问 " + baseUrl + "/products/7"));
-        assertTrue(message.endsWith("本周帖子：已跳过\n原因：推荐产品介绍太短"));
+        assertTrue(message.endsWith("本周帖子：已跳过\n原因：推荐产品介绍太短，写不出有依据的内容"));
     }
 
     @Test
@@ -1560,6 +1654,7 @@ public class WatchaCheckInTaskTest {
         server.createContext("/api/v2/products/", this::handleProduct);
         server.createContext("/api/v2/products", this::handleProductList);
         server.createContext("/api/v2/discuss/posts", this::handleDiscuss);
+        server.createContext("/api/v2/reviews/", this::handleReplies);
         server.createContext("/v1/chat/completions", this::handleAi);
         server.createContext("/v1/responses", exchange -> {
             nativeSearchRequests.incrementAndGet();
@@ -1702,6 +1797,10 @@ public class WatchaCheckInTaskTest {
         if (path.endsWith("/claim-reward")) {
             claimPaths.add(path);
             claimBodies.add(body);
+            if (claimFails) {
+                json(exchange, 500, "{\"statusCode\":500,\"message\":\"领奖服务暂不可用\"}");
+                return;
+            }
             if (path.contains("/completion-items/review_1/")) {
                 reviewItemClaimed = true;
                 claimedGuazi.addAndGet(30);
@@ -1716,6 +1815,10 @@ public class WatchaCheckInTaskTest {
             return;
         }
         questFetches.incrementAndGet();
+        if (questFetchFailAfter > 0 && questFetches.get() > questFetchFailAfter) {
+            json(exchange, 500, "{\"statusCode\":500,\"message\":\"任务进度暂不可用\"}");
+            return;
+        }
         json(exchange, 200, questPayload());
         weeklyPostCount += pendingPosts;
         pendingPosts = 0;
@@ -1765,7 +1868,24 @@ public class WatchaCheckInTaskTest {
                 json(exchange, 200, "{\"statusCode\":200,\"data\":{\"id\":9001}}");
                 return;
             }
-            json(exchange, 405, "{\"statusCode\":405}");
+            // 回评目标：一条别人写的、内容和时间都合格的猹评。
+            JSONArray items = new JSONArray();
+            if (replyTargetExists) {
+                items.add(JSONUtil.createObj()
+                        .set("id", 7001)
+                        .set("user_id", 20250101)
+                        .set("reply_count", 0)
+                        .set("is_deleted", false)
+                        .set("create_at", java.time.Instant.now().minusSeconds(3600).toString())
+                        .set("content", "这款工具我用了一周，界面清爽，导出速度也稳定，"
+                                + "就是批量处理的时候偶尔要等一会儿，整体还算顺手，"
+                                + "希望后面能把快捷键做得更统一一点。")
+                        .set("user", JSONUtil.createObj().set("nickname", "路人甲")));
+            }
+            json(exchange, 200, JSONUtil.createObj()
+                    .set("statusCode", 200)
+                    .set("data", JSONUtil.createObj().set("items", items))
+                    .toString());
             return;
         }
         String name = id == 8 ? "时者" : "切问";
@@ -1782,14 +1902,35 @@ public class WatchaCheckInTaskTest {
     }
 
     private void handleDiscuss(HttpExchange exchange) throws IOException {
-        discussBody.set(readBody(exchange));
-        discussRequests.incrementAndGet();
+        discussBody.set(readBody(exchange));        discussRequests.incrementAndGet();
         if (postProgressLags) {
             pendingPosts++;
         } else {
             weeklyPostCount++;
         }
         json(exchange, 200, "{\"statusCode\":200,\"data\":{\"id\":21}}");
+    }
+
+    /**
+     * 回评接口：{@code /api/v2/reviews/{id}/replies}。
+     * <p>
+     * GET 用来判「我回没回过」，POST 才是真的提交。
+     */
+    private void handleReplies(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        String body = readBody(exchange);
+        if (!path.endsWith("/replies")) {
+            json(exchange, 404, "{\"statusCode\":404,\"message\":\"not found\"}");
+            return;
+        }
+        if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            replyPosts.incrementAndGet();
+            replyBody.set(body);
+            json(exchange, 200, "{\"statusCode\":200,\"data\":{\"id\":7100}}");
+            return;
+        }
+        // 还没回过：空列表。回过之后如果同一目标再被挑中会被拦，这里不需要模拟。
+        json(exchange, 200, "{\"statusCode\":200,\"data\":{\"items\":[]}}");
     }
 
     /** 试用采集用的假官网，带 og:image。 */
@@ -1818,6 +1959,17 @@ public class WatchaCheckInTaskTest {
 
     private void handleAi(HttpExchange exchange) throws IOException {
         String request = readBody(exchange);
+        // 回评的提示词也以「体裁：猹评底下的回复」开头，必须先判它，否则会被猹评分支截走。
+        if (request.contains("体裁：猹评底下的回复")) {
+            aiBodies.add(request);
+            aiRequests.incrementAndGet();
+            JSONObject payload = JSONUtil.createObj()
+                    .set("reply", "你说的导出卡顿我也遇到过，关掉其它标签页之后会顺一些。");
+            JSONObject message = JSONUtil.createObj().set("content", payload.toString());
+            json(exchange, 200, JSONUtil.createObj().set("choices",
+                    JSONUtil.createArray().put(JSONUtil.createObj().set("message", message))).toString());
+            return;
+        }
         if (request.contains("体裁：猹评")) {
             aiBodies.add(request);
             aiRequests.incrementAndGet();
