@@ -225,6 +225,37 @@ public final class WatchaRestriction {
         return since == null ? "" : UNTIL_TEXT.format(since);
     }
 
+    /**
+     * 剩余天数（向上取整），用来在推送里给个倒计时。
+     * 解析不出解封时间时返回 -1，由调用方改用兜底文案。
+     */
+    public int remainingDays(Instant now) {
+        if (until == null || since == null) {
+            return -1;
+        }
+        Instant at = now == null ? Instant.now() : now;
+        long seconds = Duration.between(at, until).getSeconds();
+        if (seconds <= 0) {
+            return 0;
+        }
+        return (int) Math.ceil(seconds / 86400.0);
+    }
+
+    /**
+     * 这次禁言是不是「今天才记下的」。
+     * <p>
+     * 解封时间是固定的，第一天说清范围就够了；之后每天重复同样的三行只是噪音。
+     * 用记录时间与今天（上海时区）比较，跨零点的运行不会误判成新的一天。
+     */
+    public boolean recordedToday(Instant now) {
+        if (since == null) {
+            return false;
+        }
+        Instant at = now == null ? Instant.now() : now;
+        return since.atZone(Clock.SHANGHAI).toLocalDate()
+                .equals(at.atZone(Clock.SHANGHAI).toLocalDate());
+    }
+
     public String kind() {
         return kind;
     }

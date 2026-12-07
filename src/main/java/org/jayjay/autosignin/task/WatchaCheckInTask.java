@@ -496,8 +496,13 @@ public class WatchaCheckInTask extends CheckInTask {
      * <p>
      * 和台账熔断（「已自动停写」）分开说：那条是我们自己的推断，这条是站点给的处罚，
      * 有明确解封时间、到期自己失效，不需要人工处理。
+     * <p>
+     * 首日说全（原因、解封时间、停写范围），之后每天只留一行带倒计时：
+     * 解封时间是固定的，第二天起再把同样三行贴一遍只是噪音，而连续几天收到
+     * 一模一样的推送反而会让人略过真正变化的部分。
      */
     private void addMuteMessage(MessageBlock block) {
+        Instant now = Instant.now();
         String until = restriction.untilText();
         if (restriction.unreadable()) {
             block.addLine("今日猹评：已停写（解封时间未知）");
@@ -506,17 +511,26 @@ public class WatchaCheckInTask extends CheckInTask {
             addStopScope(block);
             return;
         }
-        block.addLine("今日猹评：已被监猹委禁言（站点处罚，非故障）");
         if (StrUtil.isBlank(until)) {
-            // 站点没给期限时原文是唯一线索，必须留着；给了期限就不再重复一遍同一句话。
+            // 站点没给期限时只能按兜底窗口重试，原文是唯一线索。
+            block.addLine("今日猹评：已被监猹委禁言（站点处罚，非故障）");
             block.addLine("停写至：", "24 小时后重试（站点未给解封时间）");
             if (StrUtil.isNotBlank(restriction.reason())) {
                 block.addLine("站点原文：", restriction.reason());
             }
-        } else {
-            block.addLine("停写至：", until, "（站点给的解封时间，到期自动恢复）");
+            addStopScope(block);
+            return;
         }
-        addStopScope(block);
+        if (restriction.recordedToday(now)) {
+            block.addLine("今日猹评：已被监猹委禁言（站点处罚，非故障）");
+            block.addLine("停写至：", until, "（站点给的解封时间，到期自动恢复）");
+            addStopScope(block);
+            return;
+        }
+        // 后续每天一行，带倒计时，能一眼看出是在等解封而不是又出了新问题。
+        int days = restriction.remainingDays(now);
+        String countdown = days <= 1 ? "不到 1 天" : days + " 天";
+        block.addLine("今日猹评：禁言中（还剩" + countdown + "，" + until + " 解封）");
     }
 
     /**

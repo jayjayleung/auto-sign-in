@@ -340,6 +340,100 @@ public class WatchaCheckInTaskTest {
     }
 
     @Test
+    public void 禁言第二天的推送只留一行带倒计时() throws Exception {
+        // 解封时间是固定的：首日说清原因、范围就够，之后每天重复同样三行只是噪音。
+        // 线上 12-06 与 12-07 两天的推送除了瓜子数几乎逐字相同。
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
+                ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(3L * 86400) + "\","
+                        + "\"until\":\"" + java.time.Instant.now().plusSeconds(4L * 86400) + "\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        String message = task.getMessageBlocks().toString();
+        assertTrue("要说明还在禁言中：" + message, message.contains("禁言中"));
+        assertTrue("要给倒计时：" + message, message.contains("还剩4 天"));
+        assertFalse("首日的停写范围说明不该每天重复：" + message, message.contains("范围："));
+        assertFalse("首日的「停写至」也不该每天重复：" + message, message.contains("停写至："));
+        assertFalse("不该每天重复站点原文：" + message, message.contains("站点原文"));
+        assertEquals("禁言期签到照常", SiteResult.RESTRICTED, task.getNotificationSection().getResult());
+    }
+
+    @Test
+    public void 禁言首日仍给完整说明() throws Exception {
+        // 第一次告知必须说清原因、解封时间和停写范围，否则第二天起只有一行会看不懂。
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
+                ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                        + "\"since\":\"" + java.time.Instant.now() + "\","
+                        + "\"until\":\"" + java.time.Instant.now().plusSeconds(6L * 86400) + "\"}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        String message = task.getMessageBlocks().toString();
+        assertTrue("首日要说明是站点处罚：" + message, message.contains("已被监猹委禁言"));
+        assertTrue("首日要给出解封时间：" + message, message.contains("停写至："));
+        assertTrue("首日要说明停写范围：" + message, message.contains("范围："));
+        assertTrue("首日要标明非故障：" + message, message.contains("非故障"));
+    }
+
+    @Test
+    public void remainingDaysRoundsUpSoTheLastDayIsNotZero() {
+        // 剩 4.2 天要显示「还剩 5 天」，否则最后一天会显示成 0 天却仍在禁言。
+        java.time.Instant now = java.time.Instant.parse("2026-12-07T00:00:00Z");
+        WatchaRestriction restriction = WatchaRestriction.read(writeRestriction(
+                "2026-12-05T00:00:00Z", "2026-12-11T19:09:52Z"));
+        assertEquals(5, restriction.remainingDays(now));
+
+        WatchaRestriction soon = WatchaRestriction.read(writeRestriction(
+                "2026-12-05T00:00:00Z", "2026-12-07T12:00:00Z"));
+        assertEquals("只剩半天也要算 1 天", 1, soon.remainingDays(now));
+
+        WatchaRestriction expired = WatchaRestriction.read(writeRestriction(
+                "2026-12-05T00:00:00Z", "2026-12-06T00:00:00Z"));
+        assertEquals("已过期返回 0", 0, expired.remainingDays(now));
+    }
+
+    @Test
+    public void recordedTodayUsesShanghaiDate() {
+        // 跨零点运行不能把昨天的记录误判成今天刚记的，否则又会退回首日长文案。
+        WatchaRestriction today = WatchaRestriction.read(writeRestriction(
+                "2026-12-07T01:00:00Z", "2026-12-11T19:09:52Z"));
+        assertTrue(today.recordedToday(java.time.Instant.parse("2026-12-07T03:00:00Z")));
+
+        WatchaRestriction yesterday = WatchaRestriction.read(writeRestriction(
+                "2026-12-06T01:00:00Z", "2026-12-11T19:09:52Z"));
+        assertFalse(yesterday.recordedToday(java.time.Instant.parse("2026-12-07T03:00:00Z")));
+    }
+
+    private java.io.File writeRestriction(String since, String until) {
+        try {
+            java.io.File file = java.io.File.createTempFile("watcha-restriction", ".json");
+            file.deleteOnExit();
+            java.nio.file.Files.write(file.toPath(),
+                    ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
+                            + "\"since\":\"" + since + "\",\"until\":\"" + until + "\"}")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return file;
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Test
     public void 禁言期内不再挑产品也不再调AI() throws Exception {
         // 记录一条仍在有效期内的处罚，确认猹评链路整条跳过：
         // 不接任务、不读产品、不生成文案，也不再等随机延迟。
