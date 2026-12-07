@@ -60,7 +60,11 @@ public final class DashboardApplication {
         for (SiteModule site : SiteModules.all()) {
             specs.addAll(site.options());
         }
-        new DashboardServer(new DashboardState(stateRoot, instances, configDir, specs), user, password)
+        // 快照过期阈值：与 StaleRunCheck 的 STALE_CHECK_HOURS 同口径，
+        // 缺省 26 小时——签到每天一次，超过一天多没更新才算真的不对。
+        int staleHours = options.integer(DashboardServer.STALE_HOURS_KEY, DashboardState.DEFAULT_STALE_HOURS);
+        new DashboardServer(
+                new DashboardState(stateRoot, instances, configDir, specs, staleHours), user, password)
                 .start(bind, port);
     }
 

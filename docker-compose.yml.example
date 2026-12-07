@@ -64,6 +64,8 @@ services:
 #      - TZ=Asia/Shanghai
 #      - DASHBOARD_PORT=8090
 #      - DASHBOARD_INSTANCES=auto-sign-in,auto-sign-in-fanfan,auto-sign-in-no1
+#      # 快照多久没更新算「可能已过期」（小时），留空取 26，与 STALE_CHECK_HOURS 同口径
+#      - DASHBOARD_STALE_HOURS=26
 #    ports:
 #      # 绑所有网卡方便手机/局域网访问；不需要外部访问时改回 127.0.0.1:8090:8090
 #      - 8090:8090

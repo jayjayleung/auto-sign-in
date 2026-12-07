@@ -6,7 +6,7 @@
 import { api } from './api.js';
 import { bytes, card, details, duration, esc, kv, logBlock, pageHeader, pill, table } from './util.js';
 import { link } from './router.js';
-import { configTable, levelKind, problemPills, siteCards, siteSummary, switchTable } from './views.js';
+import { configTable, levelKind, levelText, problemPills, runStatePill, siteCards, siteSummary, switchTable } from './views.js';
 
 /** 实例列表：只有摘要，点进去看详情。 */
 export async function renderInstances(container) {
@@ -17,8 +17,10 @@ export async function renderInstances(container) {
         return [
             link(`/instances/${encodeURIComponent(item.name)}`, esc(item.name)),
             item.available ? pill('可读', 'ok') : pill('不可读', 'warn'),
-            item.ranToday ? pill('今日已跑', 'ok') : pill('今日未跑', 'warn'),
-            pill(levelText(item.level), levelKind(item.level)),
+            runStatePill(item.runState),
+            item.enabled === false
+                ? pill('已关闭', 'mute')
+                : pill(levelText(item.level), levelKind(item.level)),
             sites.map((site) => siteSummary(site)).join(' ') || '—',
             lastRun.hasRecord ? esc(lastRun.finishedAt) : pill('无', 'mute'),
             { num: true, html: lastRun.durationSeconds ? esc(duration(lastRun.durationSeconds)) : '—' },
@@ -60,16 +62,20 @@ export async function renderInstanceDetail(container, params) {
     const sites = data.sites || [];
 
     const overview = card('', kv([
-        ['健康度', pill(levelText(data.level), levelKind(data.level))],
+        ['健康度', data.enabled === false
+            ? pill('已关闭', 'mute')
+            : pill(levelText(data.level), levelKind(data.level))],
+        ['今日', runStatePill(data.runState)],
         ['问题', problemPills(data.problems)],
         ['最近运行', lastRun.hasRecord
             ? `${esc(lastRun.finishedAt)} · ${duration(lastRun.durationSeconds)} ${lastRun.exceptionCount > 0 ? pill(`${lastRun.exceptionCount} 异常`, 'bad') : pill('正常', 'ok')}`
             : pill('等下一次运行', 'mute')]
     ]));
 
+    const staleHours = data.staleHours || 26;
     const sitesHtml = sites.length === 0
         ? card('站点状态', `<div class="empty">还没有任何站点快照。跑一次签到后会出现。</div>`)
-        : `<div class="grid cols-2">${sites.map(siteCards).join('')}</div>`;
+        : `<div class="grid cols-2">${sites.map((site) => siteCards(site, staleHours)).join('')}</div>`;
 
     const historyRows = (data.history || []).map((record) => [
         link(`/runs/${encodeURIComponent(record.instance || name)}/${encodeURIComponent(record.file)}`,
@@ -115,18 +121,4 @@ export async function renderInstanceDetail(container, params) {
         + logCard
         + `<div class="section-title">配置</div>`
         + configCard;
-}
-
-/** 等级的中文说法，供表格里显示。 */
-function levelText(level) {
-    if (level === 'BAD') {
-        return '需处理';
-    }
-    if (level === 'WARN') {
-        return '有提示';
-    }
-    if (level === 'OK') {
-        return '正常';
-    }
-    return '未知';
 }

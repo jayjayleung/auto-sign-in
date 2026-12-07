@@ -143,7 +143,8 @@ final class SiemensStatus {
                 : disabled ? SiteStatus.Level.MUTE : SiteStatus.Level.OK;
         String headline = disabled ? "已按配置关闭"
                 : ranToday ? "今日已执行" : "今日未执行";
-        return builder.level(overall).headline(headline).build();
+        // 关闭是主动选择：级别仍是 MUTE（不算异常），但 applied=false 让它不参与实例级健康度。
+        return builder.level(overall).applied(!disabled).headline(headline).build();
     }
 
     /** 锁定状态，供总体判定与问题列表复用。 */

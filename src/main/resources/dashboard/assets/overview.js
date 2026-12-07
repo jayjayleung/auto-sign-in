@@ -5,7 +5,7 @@
 import { api } from './api.js';
 import { card, duration, esc, pageHeader, pill, table } from './util.js';
 import { link } from './router.js';
-import { levelKind, problemPills, siteSummary } from './views.js';
+import { levelKind, levelText, problemPills, runStatePill, siteSummary } from './views.js';
 
 export async function renderOverview(container) {
     const data = await api.overview();
@@ -34,7 +34,7 @@ export async function renderOverview(container) {
 
     const statCards = `<div class="grid cols-3">
         ${card('今日运行', `<div class="stat">${totals.withTodayRecord || 0} / ${totals.instances || 0}</div>
-            <div class="sub">${exceptionPill}</div>`)}
+            <div class="sub">${exceptionPill}${runExtras(instances)}</div>`)}
         ${card('健康度', `<div class="stat">${(totals.bad || 0) > 0 ? '需处理' : (totals.warn || 0) > 0 ? '有提示' : '正常'}</div>
             <div class="sub">${(totals.bad || 0) > 0
                 ? pill(`${totals.bad} 个实例有问题`, 'bad')
@@ -49,8 +49,10 @@ export async function renderOverview(container) {
         const sites = item.sites || [];
         return [
             link(`/instances/${encodeURIComponent(item.name)}`, esc(item.name)),
-            item.ranToday ? pill('今日已跑', 'ok') : pill('今日未跑', 'warn'),
-            pill(levelText(item.level), levelKind(item.level)),
+            runStatePill(item.runState),
+            item.enabled === false
+                ? pill('已关闭', 'mute')
+                : pill(levelText(item.level), levelKind(item.level)),
             sites.map((site) => siteSummary(site)).join(' ') || '—',
             lastRun.hasRecord
                 ? `${esc(lastRun.finishedAt)}<div class="sub">耗时 ${duration(lastRun.durationSeconds)}</div>`
@@ -83,15 +85,17 @@ function siteProblems(sites) {
     return problemPills(problems);
 }
 
-function levelText(level) {
-    if (level === 'BAD') {
-        return '需处理';
-    }
-    if (level === 'WARN') {
-        return '有提示';
-    }
-    if (level === 'OK') {
-        return '正常';
-    }
-    return '未知';
+/**
+ * 「今日运行」卡片的补充说明：正在跑、还没到点、真漏了要分开说。
+ * 以前这三者都显示成「今日未跑」，于是每天凌晨到跑完都在误报。
+ */
+function runExtras(instances) {
+    const running = instances.filter((item) => item.runState === 'running').length;
+    const notDue = instances.filter((item) => item.runState === 'notDue').length;
+    const missed = instances.filter((item) => item.runState === 'missed').length;
+    const interrupted = instances.filter((item) => item.runState === 'interrupted').length;
+    return (running > 0 ? ` ${pill(`${running} 个正在运行`, 'mute')}` : '')
+        + (notDue > 0 ? ` ${pill(`${notDue} 个未到点`, 'mute')}` : '')
+        + (missed > 0 ? ` ${pill(`${missed} 个今日未跑`, 'warn')}` : '')
+        + (interrupted > 0 ? ` ${pill(`${interrupted} 个上次未正常结束`, 'warn')}` : '');
 }

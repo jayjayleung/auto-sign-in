@@ -8,10 +8,10 @@ import cn.hutool.json.JSONUtil;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.MessageLine;
 import org.jayjay.autosignin.entity.NotificationSection;
+import org.jayjay.autosignin.entity.SiteResult;
 import org.jayjay.autosignin.config.Options;
 import org.jayjay.autosignin.state.StateStore;
 import org.jayjay.autosignin.util.MessageRenderer;
-
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -205,10 +205,14 @@ public final class RunHistory {
         JSONObject json = new JSONObject();
         if (section == null) {
             json.set("title", "");
+            json.set("status", SiteResult.OK.name());
             json.set("blocks", new JSONArray());
             return json;
         }
         json.set("title", StrUtil.nullToEmpty(section.getTitle()));
+        // 落状态：详情页要把失败站点和成功站点区分开，只靠文案里有没有「失败」两个字不可靠。
+        SiteResult result = section.getResult() == null ? SiteResult.OK : section.getResult();
+        json.set("status", result.name());
         JSONArray blocks = new JSONArray();
         if (section.getBlocks() != null) {
             for (MessageBlock block : section.getBlocks()) {
@@ -284,6 +288,22 @@ public final class RunHistory {
             } catch (Exception ignored) {
                 // 清理失败不影响本次记录。
             }
+        }
+    }
+
+    /**
+     * 解析落盘的时间戳；格式不对返回 null。
+     * <p>
+     * 看板要用它算「距上次完成多久」，所以必须拿到真实时刻而不是展示文本。
+     */
+    public static Instant parseInstant(String text) {
+        if (StrUtil.isBlank(text)) {
+            return null;
+        }
+        try {
+            return java.time.OffsetDateTime.parse(text.trim()).toInstant();
+        } catch (DateTimeParseException e) {
+            return null;
         }
     }
 

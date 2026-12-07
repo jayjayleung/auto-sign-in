@@ -5,6 +5,7 @@ import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.NotificationSection;
 import org.jayjay.autosignin.entity.SiteResult;
 import org.jayjay.autosignin.history.RunHistory;
+import org.jayjay.autosignin.history.RunState;
 import org.jayjay.autosignin.site.SiteModule;
 import org.jayjay.autosignin.site.Sites;
 import org.jayjay.autosignin.state.StateStore;
@@ -51,9 +52,13 @@ public class MainApplication {
                     + lock.file() + "）");
             return;
         }
+        // 标记「正在跑」：运行记录只在结束后才写，没有这份标记的话，
+        // 看板在跑的那二十几分钟里只能显示「今日未跑」，看起来像没跑成。
+        RunState.markRunning(stateDir, startedAt);
         try {
             runAll(stateDir, startedAt);
         } finally {
+            RunState.markFinished(stateDir, Instant.now());
             lock.release();
         }
     }

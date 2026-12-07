@@ -127,5 +127,26 @@ function renderSectionCard(section) {
             .join('<br>');
         return `<p class="block">${lines}</p>`;
     }).join('');
-    return card(section.title, blocks || `<div class="empty">（空）</div>`);
+    // 状态来自记录里的显式字段：以前只能看文案里有没有「失败」两个字，措辞一变就判错。
+    return card(section.title, blocks || `<div class="empty">（空）</div>`, {
+        aside: sectionPill(section.status)
+    });
+}
+
+/** 单次运行里一个站点的结果状态；旧记录没有这个字段时不臆造「正常」。 */
+function sectionPill(status) {
+    if (status === 'FAILED') {
+        return pill('失败', 'bad');
+    }
+    if (status === 'RESTRICTED') {
+        return pill('受限', 'warn');
+    }
+    if (status === 'SKIPPED') {
+        return pill('跳过', 'mute');
+    }
+    if (status === 'OK') {
+        return pill('正常', 'ok');
+    }
+    // 升级前的记录里没有 status：显示成「正常」会把当年的失败说成成功。
+    return pill('未记录状态', 'mute');
 }

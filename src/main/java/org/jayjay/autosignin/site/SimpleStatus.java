@@ -37,6 +37,7 @@ final class SimpleStatus {
                 .title(title)
                 .updatedAt(StatusFiles.now())
                 .level(level)
+                .applied(result != SiteResult.SKIPPED)
                 .headline(text);
 
         // 上次运行的产出才是页面真正要看的东西；没有记录时退回一句「本次结果」。
@@ -145,6 +146,7 @@ final class SimpleStatus {
                 .title(title)
                 .updatedAt(StatusFiles.now())
                 .level(level)
+                .applied(result != SiteResult.SKIPPED)
                 .headline(text)
                 .card(SiteStatus.Card.of("本次运行", fields));
         if (result == SiteResult.FAILED) {

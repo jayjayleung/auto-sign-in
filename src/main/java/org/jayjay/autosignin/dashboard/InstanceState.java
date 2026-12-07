@@ -3,13 +3,14 @@ package org.jayjay.autosignin.dashboard;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
-import cn.hutool.json.JSONUtil;
 import org.jayjay.autosignin.history.RunHistory;
+import org.jayjay.autosignin.history.RunState;
 import org.jayjay.autosignin.state.SiteStatus;
 import org.jayjay.autosignin.state.StatusWriter;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -27,11 +28,17 @@ final class InstanceState {
     private final String name;
     private final Path dir;
     private final ConfigMatrix config;
+    private final int staleHours;
 
     InstanceState(String name, Path dir, ConfigMatrix config) {
+        this(name, dir, config, DashboardState.DEFAULT_STALE_HOURS);
+    }
+
+    InstanceState(String name, Path dir, ConfigMatrix config, int staleHours) {
         this.name = name;
         this.dir = dir;
         this.config = config;
+        this.staleHours = staleHours > 0 ? staleHours : DashboardState.DEFAULT_STALE_HOURS;
     }
 
     String name() {
@@ -58,12 +65,18 @@ final class InstanceState {
         JSONArray sites = sites();
         JSONObject lastRun = lastRun();
         json.set("sites", sites);
+        // 全部站点都按配置关闭时，实例显示「已关闭」而不是灰色「未知」。
+        boolean enabled = enabled(sites);
+        json.set("enabled", enabled);
         json.set("level", overallLevel(sites));
         json.set("problems", problems(sites));
         json.set("lastRun", lastRun);
         json.set("exceptionCount", lastRun.getInt("exceptionCount", 0));
-        json.set("ranToday", ranToday(lastRun));
-        json.set("health", health(json));
+        boolean today = ranToday(lastRun);
+        json.set("ranToday", today);
+        // 「还没到点 / 正在跑 / 真漏了」：只看运行记录区分不出来，
+        // 以前这三者一律显示成「今日未跑」，每天凌晨到跑完都在误报。
+        json.set("runState", runState(today, lastRun));
         return json;
     }
 
@@ -133,6 +146,7 @@ final class InstanceState {
         json.set("title", status.title());
         json.set("updatedAt", RunHistory.displayTime(status.updatedAt()));
         json.set("level", status.level().name());
+        json.set("applied", status.applied());
         json.set("headline", status.headline());
         json.set("problems", new JSONArray(status.problems()));
         json.set("cards", status.toJson().getJSONArray("cards"));
@@ -146,9 +160,25 @@ final class InstanceState {
         json.set("available", false);
         json.set("reason", reason);
         json.set("level", SiteStatus.Level.MUTE.name());
+        // 读不出来时按「参与」处理：未知状态不该被静默排除出健康度。
+        json.set("applied", true);
         json.set("problems", new JSONArray());
         json.set("cards", new JSONArray());
         return json;
+    }
+
+    /** 至少有一个站点真的执行了，才算这个实例「开着」。 */
+    private static boolean enabled(JSONArray sites) {
+        if (sites.isEmpty()) {
+            // 一个快照都没有时不能判定为「已关闭」，交给 level 的 MUTE 表达未知。
+            return true;
+        }
+        for (int index = 0; index < sites.size(); index++) {
+            if (sites.getJSONObject(index).getBool("applied", true)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 整体等级取最严重的那个站点；一个快照都没有时是「未知」而不是「正常」。 */
@@ -157,15 +187,22 @@ final class InstanceState {
             // 没有快照说明这个实例还没跑过新版，不能显示成「正常」。
             return SiteStatus.Level.MUTE.name();
         }
-        SiteStatus.Level worst = SiteStatus.Level.MUTE;
+        boolean applied = false;
+        SiteStatus.Level worst = SiteStatus.Level.OK;
         for (int index = 0; index < sites.size(); index++) {
             JSONObject site = sites.getJSONObject(index);
+            if (!site.getBool("applied", true)) {
+                // 按配置关闭的站点不参与取最坏值：它是主动选择，不该把实例拉灰。
+                continue;
+            }
+            applied = true;
             SiteStatus.Level level = SiteStatus.Level.parse(site.getStr("level"));
             if (level != null && severity(level) > severity(worst)) {
                 worst = level;
             }
         }
-        return worst.name();
+        // 所有站点都关了：既不是正常也不是未知，用 MUTE 表达「不适用」。
+        return applied ? worst.name() : SiteStatus.Level.MUTE.name();
     }
 
     /** 严重程度排序，用于取最坏值。MUTE 比 OK 高一级：状态未知不该被当成正常。 */
@@ -205,21 +242,14 @@ final class InstanceState {
     }
 
     /**
-     * 健康度判定：只汇总站点上报的问题，不在这里判断任何业务阈值。
-     * 阈值归站点，页面只负责显示。
+     * 「现在这一轮处于哪种情况」：running / interrupted / done / notDue / missed / unknown。
+     * <p>
+     * 判定逻辑在 {@link RunState} 里，这里只负责把需要的输入取出来：
+     * 状态文件、今天是否有完成记录、上次完成时间。
      */
-    private JSONObject health(JSONObject summary) {
-        JSONObject json = new JSONObject();
-        JSONArray problems = summary.getJSONArray("problems");
-        List<String> texts = new ArrayList<String>();
-        if (problems != null) {
-            for (int index = 0; index < problems.size(); index++) {
-                texts.add(problems.getStr(index));
-            }
-        }
-        json.set("problems", texts);
-        json.set("level", texts.isEmpty() ? "ok" : "warn");
-        return json;
+    private String runState(boolean today, JSONObject lastRun) {
+        Instant lastFinished = RunHistory.parseInstant(lastRun.getStr("finishedAtIso"));
+        return RunState.classify(RunState.read(dir), today, Instant.now(), staleHours, lastFinished);
     }
 
     // ==================== 运行记录 ====================
@@ -235,22 +265,23 @@ final class InstanceState {
         return runSummary(records.get(0));
     }
 
-    /** 分页取历史，跳过 offset 条后取 limit 条。 */
+    /**
+     * 分页取历史，跳过 offset 条后取 limit 条。
+     * <p>
+     * 返回的是列表行摘要而不是原始记录：详情页表格只用时间、耗时、异常数与站点名，
+     * 原始记录里的 {@code console} 和 {@code sections} 加起来占了这条接口九成体积。
+     * 需要完整内容的点进单条运行详情走 {@code /api/runs/{instance}/{file}}。
+     */
     JSONArray history(int offset, int limit) {
         JSONArray array = new JSONArray();
         List<String> names = RunHistory.list(dir);
         for (int index = Math.max(0, offset); index < names.size() && array.size() < limit; index++) {
             JSONObject record = RunHistory.readOne(dir, names.get(index));
             if (record != null) {
-                array.add(record);
+                array.add(runSummary(record));
             }
         }
         return array;
-    }
-
-    /** 历史条数，给列表页算分页。 */
-    int historyCount() {
-        return RunHistory.list(dir).size();
     }
 
     /** 把一条记录压成列表行需要的字段，避免列表页拖着整份 console 走。 */
@@ -260,6 +291,8 @@ final class InstanceState {
         json.set("instance", name);
         json.set("startedAt", RunHistory.displayTime(record.getStr("startedAt")));
         json.set("finishedAt", RunHistory.displayTime(record.getStr("finishedAt")));
+        // 原始 ISO 时间：页面算「距今多久」时不能被展示用的格式化文本影响。
+        json.set("finishedAtIso", StrUtil.nullToEmpty(record.getStr("finishedAt")));
         json.set("durationSeconds", record.getLong("durationSeconds", 0L));
         json.set("exceptionCount", record.getInt("exceptionCount", 0));
         JSONArray sections = record.getJSONArray("sections");
@@ -308,14 +341,5 @@ final class InstanceState {
                     .set("tail", LogTail.read(file, tailLines)));
         }
         return array;
-    }
-
-    /** JSON 拼接辅助：把快照里的字段挂到实例节点上时用得到。 */
-    static JSONObject parse(String text) {
-        try {
-            return JSONUtil.parseObj(text);
-        } catch (Exception e) {
-            return new JSONObject();
-        }
     }
 }

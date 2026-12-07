@@ -137,6 +137,7 @@ public final class SiteStatus {
     private final String updatedAt;
     private final Level level;
     private final String headline;
+    private final boolean applied;
     private final List<String> problems;
     private final List<Card> cards;
 
@@ -146,6 +147,7 @@ public final class SiteStatus {
         this.updatedAt = StrUtil.nullToEmpty(builder.updatedAt);
         this.level = builder.level == null ? Level.MUTE : builder.level;
         this.headline = StrUtil.nullToEmpty(builder.headline);
+        this.applied = builder.applied;
         this.problems = new ArrayList<String>(builder.problems);
         this.cards = new ArrayList<Card>(builder.cards);
     }
@@ -174,6 +176,20 @@ public final class SiteStatus {
         return headline;
     }
 
+    /**
+     * 这个站点本次是否真的执行了。
+     * <p>
+     * 与 {@link #level()} 正交：按配置关闭时 level 是 {@link Level#MUTE}（不该算作异常），
+     * applied 是 false（不该参与实例级健康度）。两者混在一个枚举里会让
+     * 「关了两个站点、其余正常」的实例被拉成灰色「未知」。
+     * <p>
+     * 缺省为 true：旧快照没有这个字段，说明写它的版本还没有关闭语义，
+     * 一律按「参与」处理，与升级前行为一致。
+     */
+    public boolean applied() {
+        return applied;
+    }
+
     public List<String> problems() {
         return Collections.unmodifiableList(problems);
     }
@@ -189,6 +205,7 @@ public final class SiteStatus {
         private String updatedAt = "";
         private Level level = Level.MUTE;
         private String headline = "";
+        private boolean applied = true;
         private final List<String> problems = new ArrayList<String>();
         private final List<Card> cards = new ArrayList<Card>();
 
@@ -213,6 +230,15 @@ public final class SiteStatus {
 
         public Builder headline(String value) {
             this.headline = value;
+            return this;
+        }
+
+        /**
+         * 本次是否真的执行了这个站点。按配置关闭时传 false：
+         * level 仍是 MUTE（不算异常），但不参与实例级健康度聚合。
+         */
+        public Builder applied(boolean value) {
+            this.applied = value;
             return this;
         }
 
@@ -246,6 +272,10 @@ public final class SiteStatus {
         json.set("updatedAt", updatedAt);
         json.set("level", level.name());
         json.set("headline", headline);
+        // 只在关闭时输出：旧快照没有这个键，读回缺省即为 true，语义与升级前一致。
+        if (!applied) {
+            json.set("applied", false);
+        }
         json.set("problems", new JSONArray(problems));
         JSONArray cardArray = new JSONArray();
         for (Card card : cards) {
@@ -337,6 +367,7 @@ public final class SiteStatus {
                 .title(json.getStr("title"))
                 .updatedAt(json.getStr("updatedAt"))
                 .headline(json.getStr("headline"))
+                .applied(json.getBool("applied", true))
                 .level(readLevel(json.getStr("level"), site));
         JSONArray problems = json.getJSONArray("problems");
         if (problems != null) {

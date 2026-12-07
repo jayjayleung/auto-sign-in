@@ -252,6 +252,7 @@ final class WatchaStatus {
         SiteStatus.Level overall = bad ? SiteStatus.Level.BAD : warn ? SiteStatus.Level.WARN
                 : disabled ? SiteStatus.Level.MUTE : SiteStatus.Level.OK;
         return builder.level(overall)
+                .applied(!disabled)
                 .headline(disabled ? "已按配置关闭"
                         : bad ? "需要处理"
                         : muteActiveNow(stateDir) ? "站点禁言中"

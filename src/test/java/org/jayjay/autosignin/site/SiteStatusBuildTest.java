@@ -105,6 +105,27 @@ public class SiteStatusBuildTest {
         assertEquals("已按配置关闭", status.headline());
     }
 
+    @Test
+    public void 按配置关闭的站点声明自己不参与健康度() throws Exception {
+        // level=MUTE 表达「不是异常」，applied=false 表达「不参与实例级健康度」。
+        // 两者缺一，关掉两个站点的实例就会被显示成灰色「未知」。
+        Path dir = prepare();
+
+        assertFalse("西门子关闭时不参与", SiemensStatus.build(dir, null, SiteResult.SKIPPED).applied());
+        assertFalse("观猹关闭时不参与", WatchaStatus.build(dir, SiteResult.SKIPPED).applied());
+        assertFalse("简单站点关闭时不参与",
+                SimpleStatus.build(dir, "modb", "墨天轮签到", SiteResult.SKIPPED).applied());
+    }
+
+    @Test
+    public void 正常执行的站点声明自己参与健康度() throws Exception {
+        Path dir = prepare();
+
+        assertTrue(SiemensStatus.build(dir, null, SiteResult.OK).applied());
+        assertTrue(WatchaStatus.build(dir, SiteResult.OK).applied());
+        assertTrue(SimpleStatus.build(dir, "modb", "墨天轮签到", SiteResult.OK).applied());
+    }
+
     // ==================== 阈值归站点 ====================
 
     @Test

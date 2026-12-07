@@ -96,6 +96,31 @@ public class SiteStatusTest {
     }
 
     @Test
+    public void 关闭的站点往返后仍是关闭() {
+        SiteStatus closed = SiteStatus.builder("siemens")
+                .title("西门子")
+                .level(SiteStatus.Level.MUTE)
+                .applied(false)
+                .headline("已按配置关闭")
+                .build();
+
+        assertTrue(closed.toJson().containsKey("applied"));
+        SiteStatus restored = SiteStatus.parse(closed.toJson().toString()).status();
+
+        assertFalse(restored.applied());
+        assertEquals("关闭不改变级别语义", SiteStatus.Level.MUTE, restored.level());
+    }
+
+    @Test
+    public void 未声明applied的快照按参与处理() {
+        // 兼容旧快照：升级前写的文件没有这个字段，语义应当与升级前完全一致。
+        JSONObject json = sample().toJson();
+
+        assertFalse("默认不写这个键，避免给旧读法制造无关差异", json.containsKey("applied"));
+        assertTrue(SiteStatus.fromJson(json).status().applied());
+    }
+
+    @Test
     public void 非法JSON返回原因而不是空快照() {
         assertFalse(SiteStatus.parse("not a json").ok());
         assertFalse(SiteStatus.parse("").ok());

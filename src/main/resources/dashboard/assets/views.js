@@ -29,6 +29,46 @@ export function problemPills(problems) {
     return items.length === 0 ? pill('正常', 'ok') : items.join(' ');
 }
 
+/** 等级的中文说法。两个页面都要用，放这里避免各写一份副本。 */
+export function levelText(level) {
+    if (level === 'BAD') {
+        return '需处理';
+    }
+    if (level === 'WARN') {
+        return '有提示';
+    }
+    if (level === 'OK') {
+        return '正常';
+    }
+    return '未知';
+}
+
+/**
+ * 运行态的中文说法。
+ * <p>
+ * 只看运行记录区分不出「还没到点」和「真漏了」，所以后端按计划时间算好六种状态，
+ * 这里只负责翻译与上色。unknown 用 mute：没有信息不等于出问题。
+ */
+const RUN_STATE = {
+    running: { text: '正在运行', kind: 'mute' },
+    interrupted: { text: '上次未正常结束', kind: 'warn' },
+    done: { text: '今日已跑', kind: 'ok' },
+    notDue: { text: '等待今日运行', kind: 'mute' },
+    missed: { text: '今日未跑', kind: 'warn' },
+    unknown: { text: '暂无记录', kind: 'mute' }
+};
+
+/** 运行态药丸；不认识的值降级为「暂无记录」，不臆造状态。 */
+export function runStatePill(state) {
+    const item = RUN_STATE[state] || RUN_STATE.unknown;
+    return pill(item.text, item.kind);
+}
+
+/** 站点是否按配置关闭；关闭的站点不参与健康度，页面上要写清楚。 */
+export function isClosed(site) {
+    return site && site.applied === false;
+}
+
 /** 一张站点卡片：标题 + 字段 + 可选表格。aside 用于挂快照时间之类的提示。 */
 export function statusCard(item) {
     const fields = (item.fields || []).map((field) => [
@@ -58,7 +98,7 @@ export function statusCard(item) {
  * <p>
  * 时间只挂在第一张卡片上：每张都标一遍反而变成噪音。
  */
-export function siteCards(site) {
+export function siteCards(site, staleHours) {
     if (!site.available) {
         return card(site.title || site.site,
             `<div class="empty">${esc(site.reason || '状态快照读取失败')}</div>
@@ -69,31 +109,37 @@ export function siteCards(site) {
     if (list.length === 0) {
         return card(site.title || site.site,
             '<div class="empty">这个站点还没有上报任何状态</div>',
-            { aside: snapshotAside(site) });
+            { aside: snapshotAside(site, staleHours) });
     }
-    const aside = snapshotAside(site);
+    const aside = snapshotAside(site, staleHours);
     return list.map((item, index) => statusCard(index === 0 ? { ...item, aside } : item)).join('');
 }
 
-/** 快照时间提示；超过 12 小时标成「可能已过期」。 */
-function snapshotAside(site) {
+/** 快照时间提示；超过后端给的阈值标成「可能已过期」。 */
+function snapshotAside(site, staleHours) {
     if (!site.updatedAt) {
         return '';
     }
     const at = String(site.updatedAt);
     const text = `快照 ${esc(at)}`;
-    return isStale(at)
+    return isStale(at, staleHours)
         ? pill(text + '（可能已过期）', 'warn')
         : `<span class="sub">${text}</span>`;
 }
 
-/** 快照是否太旧。解析失败时按「不过期」处理，避免误报。 */
-function isStale(text) {
+/**
+ * 快照是否太旧。
+ * <p>
+ * 阈值由后端下发：以前这里硬编码 12 小时，而签到每天只跑一次，
+ * 于是每天固定有 12 小时被误标「可能已过期」。
+ * 解析失败时按「不过期」处理，避免误报。
+ */
+function isStale(text, staleHours) {
     const parsed = Date.parse(String(text).replace(' ', 'T') + '+08:00');
     if (Number.isNaN(parsed)) {
         return false;
     }
-    return Date.now() - parsed > 12 * 60 * 60 * 1000;
+    return Date.now() - parsed > staleHours * 60 * 60 * 1000;
 }
 
 /** 一个站点的摘要行，供概览与列表页使用。 */
@@ -103,7 +149,6 @@ export function siteSummary(site) {
     }
     return pill(site.headline || site.title || site.site, levelKind(site.level));
 }
-
 /** 开关列表：值只有开/关/默认，不含任何配置值。 */
 export function switchTable(switches) {
     const rows = (switches || []).map((item) => {

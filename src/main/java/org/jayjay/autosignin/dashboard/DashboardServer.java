@@ -38,6 +38,13 @@ public final class DashboardServer {
     public static final String PASSWORD_KEY = "DASHBOARD_PASSWORD";
     public static final String PORT_KEY = "DASHBOARD_PORT";
     public static final String BIND_KEY = "DASHBOARD_BIND";
+    /**
+     * 快照多久没更新算「可能已过期」（小时）。
+     * <p>
+     * 页面不再自带阈值：它每天跑一次，任何小于 24 的硬编码都会每天固定误报一段。
+     * 留空取 {@link DashboardState#DEFAULT_STALE_HOURS}，与 StaleRunCheck 的口径一致。
+     */
+    public static final String STALE_HOURS_KEY = "DASHBOARD_STALE_HOURS";
 
     /** 会话有效期，过期要重新登录。 */
     private static final Duration SESSION_TTL = Duration.ofHours(12);

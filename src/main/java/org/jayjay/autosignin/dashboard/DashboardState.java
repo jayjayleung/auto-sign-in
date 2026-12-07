@@ -23,10 +23,19 @@ import java.util.List;
  */
 public final class DashboardState {
 
+    /**
+     * 快照过期阈值默认值（小时）。
+     * <p>
+     * 与 {@code StaleRunCheck} 的 STALE_CHECK_HOURS 保持一致：签到每天跑一次，
+     * 快照超过一天多没更新才是真的出了问题。取 26 是为了覆盖「9:11 启动、
+     * 最长约一小时」的运行波动。
+     */
+    public static final int DEFAULT_STALE_HOURS = 26;
 
     private final Path stateRoot;
     private final List<String> instances;
     private final ConfigMatrix config;
+    private final int staleHours;
 
     public DashboardState(Path stateRoot, List<String> instances, Path configDir) {
         this(stateRoot, instances, configDir, Collections.<org.jayjay.autosignin.config.OptionSpec>emptyList());
@@ -37,9 +46,22 @@ public final class DashboardState {
      */
     public DashboardState(Path stateRoot, List<String> instances, Path configDir,
                           List<org.jayjay.autosignin.config.OptionSpec> specs) {
+        this(stateRoot, instances, configDir, specs, DEFAULT_STALE_HOURS);
+    }
+
+    /**
+     * @param staleHours 快照多久没更新算「可能已过期」。
+     *                   <p>
+     *                   以前前端把这数字硬编码成 12 小时，而签到是每天一次，
+     *                   于是每天固定误报 12 小时，还与 StaleRunCheck 的 26 小时互相矛盾。
+     *                   现在由入口按 STALE_CHECK_HOURS 的同一个口径注入。
+     */
+    public DashboardState(Path stateRoot, List<String> instances, Path configDir,
+                          List<org.jayjay.autosignin.config.OptionSpec> specs, int staleHours) {
         this.stateRoot = stateRoot;
         this.instances = instances == null ? new ArrayList<String>() : instances;
         this.config = new ConfigMatrix(configDir, specs);
+        this.staleHours = staleHours > 0 ? staleHours : DEFAULT_STALE_HOURS;
     }
 
     /** 空状态：配置缺失时供降级模式使用，不读任何目录。 */
@@ -58,7 +80,7 @@ public final class DashboardState {
             return null;
         }
         Path dir = stateRoot == null ? null : stateRoot.resolve(name);
-        return new InstanceState(name, dir, config);
+        return new InstanceState(name, dir, config, staleHours);
     }
 
     /**
@@ -71,6 +93,8 @@ public final class DashboardState {
         JSONObject root = new JSONObject();
         root.set("generatedAt", RunHistory.displayTime(Instant.now().toString()));
         root.set("today", LocalDate.now(Clock.SHANGHAI).toString());
+        // 前端用它判断站点快照是否过期，避免再维护一份硬编码阈值。
+        root.set("staleHours", staleHours);
         JSONArray list = new JSONArray();
         int ranToday = 0;
         int withTodayRecord = 0;
@@ -117,13 +141,18 @@ public final class DashboardState {
         for (String name : instances) {
             list.add(instance(name).summary());
         }
-        return new JSONObject().set("instances", list).set("total", list.size());
+        return new JSONObject().set("instances", list).set("total", list.size()).set("staleHours", staleHours);
     }
 
     /** 实例详情页；实例名不合法时返回 null。 */
     JSONObject instanceDetail(String name, int historyLimit, int logLimit, int logTailLines) {
         InstanceState state = instance(name);
-        return state == null ? null : state.detail(historyLimit, logLimit, logTailLines);
+        JSONObject detail = state == null ? null : state.detail(historyLimit, logLimit, logTailLines);
+        if (detail != null) {
+            // 详情页也要显示站点卡片，过期阈值同样得跟着口径走。
+            detail.set("staleHours", staleHours);
+        }
+        return detail;
     }
 
     /**

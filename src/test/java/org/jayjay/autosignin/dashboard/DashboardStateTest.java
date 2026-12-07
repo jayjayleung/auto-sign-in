@@ -496,4 +496,197 @@ public class DashboardStateTest {
         assertTrue(ConfigMatrix.parseEnv(empty).isEmpty());
         assertTrue(ConfigMatrix.parseEnv(empty.resolveSibling("missing.env")).isEmpty());
     }
+
+    // ==================== 按配置关闭 vs 状态未知 ====================
+
+    @Test
+    public void 关闭的站点不会把实例拉成未知() throws Exception {
+        // 这正是 fanfan / no1 的实际情况：两个站点开着且正常，其余按配置关闭。
+        prepare();
+        writeStatus("tidb", SiteStatus.Level.OK);
+        writeStatus("yonghong", SiteStatus.Level.OK);
+        closedStatus("siemens");
+        closedStatus("watcha");
+
+        JSONObject summary = instanceSummary();
+
+        assertEquals("有站点正常时，关闭的站点不该压低整体级别", "OK", summary.getStr("level"));
+        assertTrue("实例仍然是开着的", summary.getBool("enabled"));
+    }
+
+    @Test
+    public void 全部关闭时实例标记为已关闭而不是未知() throws Exception {
+        prepare();
+        closedStatus("modb");
+        closedStatus("tidb");
+
+        JSONObject summary = instanceSummary();
+
+        assertFalse("全部关闭就是没在跑", summary.getBool("enabled"));
+        assertEquals("MUTE", summary.getStr("level"));
+        assertTrue("关闭不该进问题列表", summary.getJSONArray("problems").isEmpty());
+    }
+
+    @Test
+    public void 关闭的站点仍如实显示在站点列表里() throws Exception {
+        prepare();
+        closedStatus("watcha");
+
+        JSONObject site = instanceSummary().getJSONArray("sites").getJSONObject(0);
+
+        assertFalse("前端据此显示「已关闭」", site.getBool("applied"));
+        assertEquals("MUTE", site.getStr("level"));
+        assertEquals("已按配置关闭", site.getStr("headline"));
+    }
+
+    @Test
+    public void 快照不可读仍参与健康度() throws Exception {
+        // 读不出来是「不知道」，不能像关闭那样被排除掉，否则坏掉的站点会被静默忽略。
+        prepare();
+        writeStatus("tidb", SiteStatus.Level.OK);
+        Path dir = StatusWriter.directory(instanceDir);
+        Files.createDirectories(dir);
+        Files.write(dir.resolve("siemens.json"), "{broken".getBytes(StandardCharsets.UTF_8));
+
+        JSONObject summary = instanceSummary();
+
+        assertTrue("坏快照要拉高级别", "MUTE".equals(summary.getStr("level"))
+                || "WARN".equals(summary.getStr("level")));
+        assertTrue(summary.getJSONArray("problems").toString().contains("状态不可读"));
+    }
+
+    // ==================== 过期阈值 ====================
+
+    @Test
+    public void 过期阈值由入口注入而不是前端硬编码() throws Exception {
+        prepare();
+        state = new DashboardState(stateRoot, Arrays.asList("auto-sign-in"), configDir,
+                Collections.<OptionSpec>emptyList(), 26);
+
+        assertEquals(26, state.overview().getInt("staleHours").intValue());
+        assertEquals(26, state.instanceList().getInt("staleHours").intValue());
+    }
+
+    @Test
+    public void 实例详情也带过期阈值() throws Exception {
+        prepare();
+        writeStatus("tidb", SiteStatus.Level.OK);
+
+        assertEquals(DashboardState.DEFAULT_STALE_HOURS,
+                instanceDetail().getInt("staleHours").intValue());
+    }
+
+    // ==================== 运行态 ====================
+
+    @Test
+    public void 有计划时间且没过宽限时不算漏跑() throws Exception {
+        prepare();
+        // 取一分钟前的时刻当计划时间：加上 60 分钟宽限必然还没过，所以一定不是漏跑。
+        java.time.LocalTime planned = java.time.LocalTime.now(SHANGHAI).minusMinutes(1);
+        writeRunState(false, planned.getMinute() + " " + planned.getHour() + " * * *", null);
+
+        assertEquals("notDue", instanceSummary().getStr("runState"));
+    }
+
+    @Test
+    public void 正在运行显示为运行中而不是未跑() throws Exception {
+        prepare();
+        writeRunState(true, "0 0 * * *", Instant.now().minusSeconds(120));
+
+        assertEquals("running", instanceSummary().getStr("runState"));
+        assertFalse("跑着呢，不能说今天没跑", instanceSummary().getBool("ranToday"));
+    }
+
+    @Test
+    public void 标记着在跑但早已超时算上次未正常结束() throws Exception {
+        prepare();
+        // 4 小时前标了 running 却一直没结束：进程被 kill 或容器重建了。
+        writeRunState(true, "0 0 * * *", Instant.now().minusSeconds(4 * 3600));
+
+        assertEquals("interrupted", instanceSummary().getStr("runState"));
+    }
+
+    @Test
+    public void 今天已完成时运行态是done() throws Exception {
+        prepare();
+        RunHistory.record(instanceDir, Collections.singletonList(new NotificationSection("墨天轮签到",
+                Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK)),
+                Instant.now().minusSeconds(60), Instant.now());
+
+        JSONObject summary = instanceSummary();
+
+        assertEquals("done", summary.getStr("runState"));
+        assertTrue(summary.getBool("ranToday"));
+    }
+
+    @Test
+    public void 完全没有记录时运行态是未知() throws Exception {
+        prepare();
+
+        assertEquals("新部署不该立刻标红", "unknown", instanceSummary().getStr("runState"));
+    }
+
+    // ==================== 运行记录语义 ====================
+
+    @Test
+    public void 运行记录写入分组状态() throws Exception {
+        prepare();
+        RunHistory.record(instanceDir, Arrays.asList(
+                new NotificationSection("墨天轮签到",
+                        Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK),
+                new NotificationSection("观猹签到",
+                        Collections.singletonList(MessageBlock.text("被禁言")), SiteResult.RESTRICTED)),
+                Instant.now(), Instant.now().plusSeconds(5));
+
+        JSONArray sections = instanceDetail().getJSONArray("history")
+                .getJSONObject(0).getJSONArray("sections");
+        // 详情页的 history 已压缩成摘要，完整分组走单条运行详情。
+        assertNull("摘要里不带完整分组", sections);
+
+        String file = RunHistory.list(instanceDir).get(0);
+        JSONArray raw = state.run("auto-sign-in", file).getJSONArray("sections");
+
+        assertEquals("OK", raw.getJSONObject(0).getStr("status"));
+        assertEquals("RESTRICTED", raw.getJSONObject(1).getStr("status"));
+    }
+
+    @Test
+    public void 实例详情的历史带站点名且不带完整正文() throws Exception {
+        prepare();
+        RunHistory.record(instanceDir, Arrays.asList(
+                new NotificationSection("墨天轮签到",
+                        Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK),
+                new NotificationSection("TiDB 签到",
+                        Collections.singletonList(MessageBlock.text("登录失败")), SiteResult.FAILED)),
+                Instant.now(), Instant.now().plusSeconds(5));
+
+        JSONObject row = instanceDetail().getJSONArray("history").getJSONObject(0);
+
+        assertEquals("站点列以前永远是空的", 2, row.getJSONArray("sectionTitles").size());
+        assertEquals("墨天轮签到", row.getJSONArray("sectionTitles").getStr(0));
+        assertNull("列表行不该拖整份 console", row.getStr("console"));
+        assertNull(row.getJSONArray("sections"));
+    }
+
+    /** 写一份「按配置关闭」的快照。 */
+    private void closedStatus(String site) throws Exception {
+        StatusWriter.write(instanceDir, SiteStatus.builder(site)
+                .title(site)
+                .level(SiteStatus.Level.MUTE)
+                .applied(false)
+                .headline("已按配置关闭")
+                .build());
+    }
+
+    /** 写一份运行态文件；schedule 传 null 表示模拟老版本没写过计划时间。 */
+    private void writeRunState(boolean running, String schedule, Instant startedAt) throws Exception {
+        JSONObject json = new JSONObject().set("running", running);
+        if (startedAt != null) {
+            json.set("startedAt", startedAt.atZone(SHANGHAI).toOffsetDateTime().toString());
+        }
+        if (schedule != null) {
+            json.set("schedule", schedule);
+        }
+        Files.write(instanceDir.resolve("run-state.json"), json.toString().getBytes(StandardCharsets.UTF_8));
+    }
 }
