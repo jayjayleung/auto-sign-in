@@ -164,13 +164,28 @@ public abstract class CheckInTask {
     }
 
     /**
+     * 标记「签到成功，但有一项动作真的失败了」（如签到拿到瓜子、猹评提交失败）。
+     * <p>
+     * 与 {@link #markFailed()} 的区别：主流程没坏，说成「签到失败」是错的；
+     * 与 {@link #markRestricted()} 的区别：这不是站点明确判定，是我们要人看一眼的异常。
+     * 计入异常数，但看板 headline 说「部分未完成」而不是「需要处理」。
+     * <p>
+     * 已经有 FAILED 就不降级：一轮里既有整站失败又有局部失败时，报最坏的那个。
+     */
+    protected void markPartial() {
+        if (result != SiteResult.FAILED) {
+            result = SiteResult.PARTIAL;
+        }
+    }
+
+    /**
      * 标记本次被站点限制：签到成功，但有一项动作被站点明确挡住（限期禁言等）。
      * <p>
      * 与 {@link #markFailed()} 的区别是「账号还能用，只是某个动作暂停」，
      * 不计入异常数；与 {@link #markSkipped()} 的区别是这不是我们主动放弃的。
      */
     protected void markRestricted() {
-        if (result != SiteResult.FAILED) {
+        if (result != SiteResult.FAILED && result != SiteResult.PARTIAL) {
             result = SiteResult.RESTRICTED;
         }
     }
@@ -181,7 +196,7 @@ public abstract class CheckInTask {
      * 与失败的区别是不计入异常数、也不该触发连续失败熔断。
      */
     protected void markSkipped() {
-        if (result != SiteResult.FAILED && result != SiteResult.RESTRICTED) {
+        if (result == SiteResult.OK) {
             result = SiteResult.SKIPPED;
         }
     }

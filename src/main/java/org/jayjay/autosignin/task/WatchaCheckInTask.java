@@ -131,6 +131,35 @@ public class WatchaCheckInTask extends CheckInTask {
     private WatchaBrowserTransport browserTransport;
     /** HTTP 登录拿到的 refresh_token。 */
     private String httpRefreshToken = "";
+    /**
+     * 本轮正在用的 access_token。
+     * <p>
+     * 站点给的 access_token 只有 15 分钟（实测 iat→exp 恰好 900 秒），而猹评/回评的随机延迟
+     * 最长 25 分钟，签到→提交之间还夹着 AI 生成和页面采集。令牌到期后提交就是 401
+     * 「用户未登录或令牌无效」——2026-12-12 就是这么失败的一条。
+     * <p>
+     * 所以请求发出前统一过一道 {@link #freshenIfNeeded}：快过期就用 refresh_token 换新的
+     * （refresh_token 30 天、且换令牌不会轮换它），调用方不必知道这件事。
+     */
+    private String activeToken = "";
+    /** 本轮可用的 refresh_token：先从会话文件读出来，HTTP 登录后再覆盖成最新的。 */
+    private String cachedRefreshToken = "";
+    /**
+     * 提前多少秒就把 access_token 换掉。
+     * <p>
+     * 取 2 分钟：够覆盖一次请求的网络与重试耗时（单请求超时 30 秒），
+     * 又不至于在令牌还很新的时候白白多换一次。
+     */
+    static final long TOKEN_REFRESH_MARGIN_SECONDS = 120L;
+    /**
+     * 两次换令牌的最小间隔（秒）。
+     * <p>
+     * 防的是「站点签发的令牌寿命比余量还短」这种极端情况：那时每个请求都满足「快过期」，
+     * 不限流就会变成一个请求换一次令牌。真实令牌 15 分钟，正常永远碰不到这个限制。
+     */
+    static final long REFRESH_MIN_INTERVAL_SECONDS = 30L;
+    /** 上次换令牌的时刻（秒）；0 表示本轮还没换过。 */
+    private long lastRefreshAtSeconds = 0L;
     /** 所有落地状态都放在这个目录下，测试可以指到临时目录。 */
     private final File stateDir;
     private final File sessionFile;
@@ -207,12 +236,15 @@ public class WatchaCheckInTask extends CheckInTask {
     private String openSession(String username, String password) throws Exception {
         boolean browser = optionEnabled(BROWSER_KEY, new MessageBlock());
         WatchaSession session = WatchaSession.load(sessionFile);
+        rememberRefreshToken(session.refreshToken());
         String reused = reuseSession(session, browser);
         if (StrUtil.isNotBlank(reused)) {
+            activeToken = reused;
             return reused;
         }
         if (!browser) {
             String token = login(username, password);
+            activeToken = token;
             WatchaSession.of(token, httpRefreshToken).save(sessionFile);
             return token;
         }
@@ -220,7 +252,10 @@ public class WatchaCheckInTask extends CheckInTask {
         try {
             browserTransport = WatchaBrowserTransport.open(baseUrl, browserProfile());
             String token = browserTransport.login(username, password);
-            WatchaSession.of(token, browserTransport.refreshTokenFromLogin()).save(sessionFile);
+            String refresh = browserTransport.refreshTokenFromLogin();
+            rememberRefreshToken(refresh);
+            WatchaSession.of(token, refresh).save(sessionFile);
+            activeToken = token;
             // 自检：用同一个浏览器上下文读一次自己的资料。读不到就说明 cookie 或 TLS 这条路没通
             WatchaBrowserTransport.Result probe = browserTransport.get("/api/v2/users/me", token);
             if (!probe.ok()) {
@@ -237,7 +272,9 @@ public class WatchaCheckInTask extends CheckInTask {
                 browserTransport = null;
             }
         }
-        return login(username, password);
+        String token = login(username, password);
+        activeToken = token;
+        return token;
     }
 
     // ==================== 签到主流程 ====================
@@ -481,8 +518,11 @@ public class WatchaCheckInTask extends CheckInTask {
                 claimQuietly(token, run);
             } else {
                 // 以前这里只打一行日志、不改状态，于是推送写「未完成」、看板显示「正常」、
-                // 异常数还是 0，三个地方各说各话。真实异常必须落成 FAILED，看板才会标红。
-                markFailed();
+                // 异常数还是 0，三个地方各说各话。
+                // 现在标 PARTIAL 而不是 FAILED：走到这里时签到已经成功了（签到失败会在上面
+                // 先标 FAILED，这里不会降级），说「本次签到失败」是错的——2026-12-12 就是这样
+                // 出现了「签到成功，获得 7 瓜子」和「本次签到失败」并存的矛盾快照。
+                markPartial();
                 System.err.println("[观猹] 任务失败：" + error);
                 run.block.addLine("任务结果：未完成");
                 run.block.addLine("原因：", error);
@@ -1148,8 +1188,30 @@ public class WatchaCheckInTask extends CheckInTask {
     /**
      * 提交类请求：浏览器模式先在对应页面停一下再在页面里发，页面浏览、cookie、TLS 一起解决；
      * 否则还是原来的纯 HTTP 通道。
+     * <p>
+     * 两条通道都要先过 {@link #freshenIfNeeded}：调用方传进来的 token 可能是二十多分钟前
+     * （签到前）拿到的，等完随机延迟再提交就已经过期了。
      */
     private void postData(String path, JSONObject body, String token, String refererPath, String action) {
+        String effective = freshenIfNeeded(token);
+        try {
+            postOnce(path, body, effective, refererPath, action);
+        } catch (IllegalStateException e) {
+            // 兜底：时钟偏差或请求恰好卡在过期那一刻时，本地判断会放过去，服务端仍会 401。
+            // 这时强制换一次令牌再重试一次——写操作有幂等风险，所以只在明确是「令牌无效」时重试。
+            if (!isTokenInvalid(e.getMessage())) {
+                throw e;
+            }
+            String refreshed = forceRefresh();
+            if (StrUtil.isBlank(refreshed) || refreshed.equals(effective)) {
+                throw e;
+            }
+            System.out.println("[观猹] " + action + "被拒为令牌无效，换新令牌后重试一次");
+            postOnce(path, body, refreshed, refererPath, action);
+        }
+    }
+
+    private void postOnce(String path, JSONObject body, String token, String refererPath, String action) {
         if (browserTransport != null) {
             try {
                 browserTransport.visit(refererPath);
@@ -1167,6 +1229,30 @@ public class WatchaCheckInTask extends CheckInTask {
         requestData(authorized(HttpRequest.post(baseUrl + path), token, refererPath)
                 .body(body.toString())
                 .execute(), action);
+    }
+
+    /** 服务端认定令牌无效时的报错文案（实测为 401「用户未登录或令牌无效」）。 */
+    static boolean isTokenInvalid(String message) {
+        String text = StrUtil.nullToEmpty(message);
+        return text.contains("未登录") || text.contains("令牌无效") || text.contains("UNAUTHORIZED");
+    }
+
+    /** 无条件用 refresh_token 换一次令牌；换不到返回空串。 */
+    private String forceRefresh() {
+        String refresh = currentRefreshToken();
+        if (StrUtil.isBlank(refresh)) {
+            return "";
+        }
+        String fresh = refreshAccessToken(refresh);
+        if (StrUtil.isBlank(fresh)) {
+            return "";
+        }
+        activeToken = fresh;
+        WatchaSession.of(fresh, refresh).save(sessionFile);
+        if (browserTransport != null) {
+            browserTransport.injectTokens(fresh, refresh);
+        }
+        return fresh;
     }
 
 
@@ -2007,14 +2093,88 @@ public class WatchaCheckInTask extends CheckInTask {
     }
 
     private HttpRequest authorized(HttpRequest request, String token, String referer) {
+        // 所有鉴权请求都从这里过：令牌快过期就先换新的，调用方拿的是旧值也不影响。
+        String effective = freshenIfNeeded(token);
         Map<String, String> headers = headers(referer);
-        headers.put("Authorization", "Bearer " + token);
+        headers.put("Authorization", "Bearer " + effective);
         // 浏览器发 GET 时不带 Content-Type，也不带 Origin，跟着一起去掉，别让请求头像被拼出来的
         if (!sendsBody(request)) {
             headers.remove("Content-Type");
             headers.remove("Origin");
         }
         return request.headerMap(headers, true).disableCookie().timeout(REQUEST_TIMEOUT);
+    }
+
+    /**
+     * 令牌快过期就用 refresh_token 换一个，返回可用的令牌。
+     * <p>
+     * 站点给的 access_token 只有 15 分钟。原来的写法是「签到前拿一次令牌，之后一路用到底」，
+     * 而猹评要等 0~25 分钟随机延迟、回评再等 0~8 分钟，签到与提交之间还夹着 AI 生成和页面采集：
+     * 延迟一旦超过 15 分钟，提交必然是 401「用户未登录或令牌无效」，签到成功也白搭。
+     * 2026-12-12 那条失败就是这么来的（令牌 09:12:18 签发、09:27:18 过期，实际提交在 09:36）。
+     * <p>
+     * 换令牌不会轮换 refresh_token（实测响应里的值与原值相同），所以可以反复换，
+     * 也不会因为「换过一次」让本地缓存的 refresh_token 失效。
+     *
+     * @return 可用的令牌；换不到时原样返回，交给服务端裁定
+     */
+    private String freshenIfNeeded(String token) {
+        long expiresAt = WatchaSession.expiresAt(token);
+        if (expiresAt <= 0) {
+            // 解不出 exp（不是三段式 JWT）：不擅自换令牌，免得把正常令牌换坏。
+            return token;
+        }
+        long nowSeconds = System.currentTimeMillis() / 1000L;
+        if (expiresAt - TOKEN_REFRESH_MARGIN_SECONDS > nowSeconds) {
+            return token;
+        }
+        // 已经换过、且手里这个还能用一会儿，就直接用它，免得一次等待里反复换。
+        if (StrUtil.isNotBlank(activeToken)
+                && WatchaSession.expiresAt(activeToken) - TOKEN_REFRESH_MARGIN_SECONDS > nowSeconds) {
+            return activeToken;
+        }
+        // 节流：站点万一签发比余量更短的令牌（例如只剩 60 秒），上面两条都会落空，
+        // 结果变成一个请求换一次令牌。真实令牌是 15 分钟，但别把这种极端情况变成请求风暴。
+        if (nowSeconds - lastRefreshAtSeconds < REFRESH_MIN_INTERVAL_SECONDS) {
+            return StrUtil.isBlank(activeToken) ? token : activeToken;
+        }
+        String refresh = currentRefreshToken();
+        if (StrUtil.isBlank(refresh)) {
+            return token;
+        }
+        String fresh = refreshAccessToken(refresh);
+        if (StrUtil.isBlank(fresh)) {
+            return token;
+        }
+        lastRefreshAtSeconds = nowSeconds;
+        adoptToken(fresh, refresh);
+        return fresh;
+    }
+
+    /** 记住新令牌：内存、会话文件、浏览器 localStorage 三处一起更新。 */
+    private void adoptToken(String accessToken, String refreshToken) {
+        activeToken = accessToken;
+        WatchaSession.of(accessToken, refreshToken).save(sessionFile);
+        if (browserTransport != null) {
+            // 浏览器通道把令牌放在 localStorage 里，换了必须同步进去，否则页面里还是旧令牌。
+            browserTransport.injectTokens(accessToken, refreshToken);
+        }
+    }
+
+    /**
+     * 本轮可用的 refresh_token：登录拿到的优先，其次用会话文件里的。
+     */
+    private String currentRefreshToken() {
+        if (StrUtil.isNotBlank(httpRefreshToken)) {
+            return httpRefreshToken;
+        }
+        return StrUtil.nullToEmpty(cachedRefreshToken);
+    }
+
+    private void rememberRefreshToken(String refreshToken) {
+        if (StrUtil.isNotBlank(refreshToken)) {
+            cachedRefreshToken = refreshToken.trim();
+        }
     }
 
     static boolean sendsBody(HttpRequest request) {

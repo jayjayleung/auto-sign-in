@@ -48,9 +48,7 @@ final class SimpleStatus {
         } else {
             builder.card(SiteStatus.Card.of("上次结果", blockFields(blocks)));
         }
-        if (result == SiteResult.FAILED) {
-            builder.problem("本次签到失败");
-        }
+        addResultProblem(builder, result);
         return builder.build();
     }
 
@@ -149,15 +147,27 @@ final class SimpleStatus {
                 .applied(result != SiteResult.SKIPPED)
                 .headline(text)
                 .card(SiteStatus.Card.of("本次运行", fields));
+        addResultProblem(builder, result);
+        return builder.build();
+    }
+
+    /**
+     * 把本次结果说成人话，同时避免「签到成功」和「本次签到失败」并存。
+     * <p>
+     * FAILED 才是签到本身没成；PARTIAL 是签到成了、后续动作真失败（如猹评提交被拒），
+     * 两种都标红，但文案必须不同，否则卡片正文写着「签到成功」而问题列表写「签到失败」。
+     */
+    private static void addResultProblem(SiteStatus.Builder builder, SiteResult result) {
         if (result == SiteResult.FAILED) {
             builder.problem("本次签到失败");
+        } else if (result == SiteResult.PARTIAL) {
+            builder.problem("签到成功，但有一项没做完");
         }
-        return builder.build();
     }
 
     /** 按配置关闭是用户的主动选择，显示成「未知」级提示，不算问题。 */
     private static SiteStatus.Level levelOf(SiteResult result) {
-        if (result == SiteResult.FAILED) {
+        if (result == SiteResult.FAILED || result == SiteResult.PARTIAL) {
             return SiteStatus.Level.BAD;
         }
         return result == SiteResult.SKIPPED ? SiteStatus.Level.MUTE : SiteStatus.Level.OK;
@@ -166,6 +176,9 @@ final class SimpleStatus {
     private static String textOf(SiteResult result) {
         if (result == SiteResult.FAILED) {
             return "签到失败";
+        }
+        if (result == SiteResult.PARTIAL) {
+            return "部分未完成";
         }
         return result == SiteResult.SKIPPED ? "已按配置关闭" : "正常";
     }

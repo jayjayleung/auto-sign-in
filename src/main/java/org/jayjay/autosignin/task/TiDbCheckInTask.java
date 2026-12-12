@@ -160,7 +160,11 @@ public class TiDbCheckInTask extends CheckInTask {
             String detail = checkInBody == null ? "" : checkInBody.getStr("detail");
             System.out.println("[TiDB] 签到结果：" + checkInRes.getStatus() + " " + detail);
             if (isSessionExpired(checkInRes.getStatus(), detail)) {
+                // 会话失效是真的失败：看板不能显示「正常」而正文写着「签到失败」。
+                // 以前这里只 addMessage + return，result 仍是 OK，于是同一份快照里
+                // headline 说「正常」、卡片说「Cookie 已失效」，自相矛盾。
                 addMessage(buildSessionExpiredBlock());
+                markFailed();
                 System.out.println("[TiDB] 签到任务结束");
                 return;
             }

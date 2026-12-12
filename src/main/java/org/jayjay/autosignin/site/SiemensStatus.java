@@ -127,6 +127,10 @@ final class SiemensStatus {
         if (result == SiteResult.FAILED) {
             bad = true;
             builder.problem("本次签到失败");
+        } else if (result == SiteResult.PARTIAL) {
+            // 签到成了、但发帖/兑换某项真失败：标红，但别说成「签到失败」。
+            bad = true;
+            builder.problem("签到成功，但有一项没做完");
         }
         // 站点锁定时即便签到能过，提问/发帖/兑换也全被拦，是真正需要处理的问题。
         // 但按配置关闭时锁定不影响任何事，只作提示，不进问题列表。

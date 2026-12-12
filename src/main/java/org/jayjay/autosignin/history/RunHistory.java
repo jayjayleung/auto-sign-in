@@ -234,7 +234,7 @@ public final class RunHistory {
         return json;
     }
 
-    /** 与通知标题的判定保持一致：状态为 {@link SiteResult#FAILED} 的分组记一次异常。 */
+    /** 与通知标题的判定保持一致：{@code failed()} 为真的分组记一次异常（含「部分未完成」）。 */
     private static int exceptionCount(List<NotificationSection> sections) {
         if (sections == null) {
             return 0;

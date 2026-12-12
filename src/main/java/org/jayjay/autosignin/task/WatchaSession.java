@@ -83,6 +83,37 @@ final class WatchaSession {
         return savedAt <= 0 ? -1 : (System.currentTimeMillis() - savedAt) / 3600000L;
     }
 
+    /**
+     * 只读 JWT 的 {@code exp}（秒），用来判断令牌还能用多久。本地解码，不校验签名也不发请求。
+     * <p>
+     * 站点给的 access_token 只有 15 分钟（实测 iat→exp 恰好 900 秒），而猹评的随机延迟
+     * 最长 25 分钟，提交前必须先看这个值决定要不要换令牌。
+     *
+     * @return 过期时间（秒）；不是三段式 JWT 或解不出来返回 -1，由调用方交给服务端裁定
+     */
+    static long expiresAt(String token) {
+        if (StrUtil.isBlank(token)) {
+            return -1;
+        }
+        String[] segments = token.trim().split("\\.");
+        if (segments.length < 2) {
+            return -1;
+        }
+        try {
+            byte[] payload = java.util.Base64.getUrlDecoder().decode(pad(segments[1]));
+            Integer exp = JSONUtil.parseObj(new String(payload, StandardCharsets.UTF_8)).getInt("exp");
+            return exp == null ? -1 : exp;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** Base64url 解码要求长度补齐；JWT 段本身不带 padding。 */
+    private static String pad(String segment) {
+        int remainder = segment.length() % 4;
+        return remainder == 0 ? segment : segment + "====".substring(remainder);
+    }
+
     static WatchaSession of(String accessToken, String refreshToken) {
         return new WatchaSession(accessToken, refreshToken, System.currentTimeMillis());
     }

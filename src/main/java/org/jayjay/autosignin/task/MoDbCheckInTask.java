@@ -96,7 +96,26 @@ public class MoDbCheckInTask extends CheckInTask {
                 System.out.println("[墨天轮] 签到任务结束");
                 return this;
             }
-            signIn(profile);
+            SignInOutcome outcome = signIn(profile);
+            if (outcome == SignInOutcome.AUTH_FAILED) {
+                // 凭证在「探活通过」和「提交签到」之间过期了：7 天有效期的 JWT 每天同一时刻跑，
+                // 到期那天正好落在这一分钟里（2026-12-12 实测只剩 3 秒），探活能过、签到就 401。
+                // 以前这里直接报「登录凭证已失效」等明天，等于白丢一天签到。
+                // 现在清掉旧会话、用账号密码重登一次再签一次，代价只是一次登录请求。
+                System.out.println("[墨天轮] 签到遇 401，凭证在两次请求之间过期，重新登录后重试一次");
+                clearSession(modbUsername);
+                JSONObject refreshed = openSession(modbUsername, modbPassword);
+                if (refreshed != null) {
+                    outcome = signIn(refreshed);
+                }
+            }
+            if (outcome == SignInOutcome.AUTH_FAILED) {
+                // 重登后仍被拒：不是到期能解释的，如实报出来等人处理。
+                addMessage(expiredBlock());
+                markFailed();
+            } else if (outcome == SignInOutcome.FAILED) {
+                markFailed();
+            }
             System.out.println("[墨天轮] 签到任务结束");
         } catch (Exception e) {
             e.printStackTrace();
@@ -181,11 +200,11 @@ public class MoDbCheckInTask extends CheckInTask {
     }
 
     /** 换加密时间戳后签到。 */
-    private void signIn(JSONObject profile) {
+    private SignInOutcome signIn(JSONObject profile) {
         String reqKey = requestKey();
         if (StrUtil.isBlank(reqKey)) {
             addMessage("签到结果：", "获取加密时间戳失败");
-            return;
+            return SignInOutcome.FAILED;
         }
         System.out.println("[墨天轮] 开始签到");
         // try-with-resources 包住整段：中间有多处 return，离开块时自动关闭响应。
@@ -197,13 +216,12 @@ public class MoDbCheckInTask extends CheckInTask {
             String body = checkInRes.body();
             JSONObject checkInBody = toJSON(body);
             if (checkInRes.getStatus() == 401) {
-                addMessage(expiredBlock());
-                return;
+                return SignInOutcome.AUTH_FAILED;
             }
             if (!checkInRes.isOk()) {
                 System.err.println("[墨天轮] 签到失败，HTTP " + checkInRes.getStatus());
                 addMessage("签到结果：", "签到失败，HTTP " + checkInRes.getStatus());
-                return;
+                return SignInOutcome.FAILED;
             }
             String str = checkInBody == null ? null : checkInBody.getStr("operateMessage");
             if (StrUtil.isBlank(str)) {
@@ -211,18 +229,31 @@ public class MoDbCheckInTask extends CheckInTask {
             }
             System.out.println("[墨天轮] 签到结果：" + str);
             addMessage("签到结果：", str);
+            return SignInOutcome.OK;
         }
     }
 
+    /** 签到这一步的结局，决定要不要重登重试、以及该不该标失败。 */
+    enum SignInOutcome {
+        /** 签到成功。 */
+        OK,
+        /** 凭证被拒（401），可以重登后重试一次。 */
+        AUTH_FAILED,
+        /** 其它失败，重试也没意义。 */
+        FAILED
+    }
+
     /**
-     * 凭证失效时的提示。走到这里说明登录已经成功过，token 却在签到接口被拒，
-     * 属于保存的会话在两次请求之间过期，下次运行会自动重新登录，不需要人工干预。
+     * 凭证失效时的提示。
+     * <p>
+     * 只有在「重新登录之后再签一次仍然 401」时才会走到这里，所以文案不能说「下次运行会处理」
+     * ——重登都救不回来，说明不是到期能解释的问题，需要人看一眼账号状态。
      */
     private MessageBlock expiredBlock() {
         return new MessageBlock()
-                .addLine(new MessageLine().appendBold("签到失败：登录凭证已失效"))
-                .addLine("原因：签到接口返回未登录，保存的会话已过期。")
-                .addLine("处理：下次运行会重新用账号密码登录，无需手动处理");
+                .addLine(new MessageLine().appendBold("签到失败：登录凭证无效"))
+                .addLine("原因：重新登录后签到接口仍返回未登录，账号登录状态可能被站点限制。")
+                .addLine("处理：用浏览器登录 www.modb.pro 确认能否正常签到，必要时改密码");
     }
 
     // ==================== 登录凭证 ====================
@@ -230,8 +261,8 @@ public class MoDbCheckInTask extends CheckInTask {
     /**
      * 读取用户信息，同时用作登录凭证的探活。
      * <p>
-     * 未认证时这个接口返回 200 + 空 body，带无效 token 时返回 403，
-     * 所以判据必须是「有 userId」，只看状态码会把匿名响应误判成登录成功。
+     * 判据必须是「有 userId」：2026-12-12 实测未认证与无效 token 都返回
+     * {@code 200 + 空 body}（不是注释里曾写的 403），只看状态码会把匿名响应当成登录成功。
      *
      * @return 用户信息；凭证无效返回 null
      */
@@ -330,12 +361,26 @@ public class MoDbCheckInTask extends CheckInTask {
 
     /**
      * 本地判断凭证是否已过期，省掉一次注定失败的请求。
+     * <p>
+     * 留 {@link #EXPIRY_MARGIN_SECONDS} 的余量而不是卡在 {@code exp} 那一秒：
+     * 探活通过之后还要取时间戳、再提交签到，两次请求之间令牌可能刚好过点。
+     * 2026-12-12 实测就是这样丢了一天——探活时还剩 2 秒，签到请求到达时已经过期。
+     * <p>
      * 解不出 exp 时按「未过期」处理，交给服务端裁定，避免把格式变化误判成过期。
      */
     static boolean tokenExpired(String token) {
         long expiresAt = tokenExpiresAt(token);
-        return expiresAt > 0 && expiresAt * 1000L <= System.currentTimeMillis();
+        return expiresAt > 0
+                && expiresAt * 1000L - EXPIRY_MARGIN_SECONDS * 1000L <= System.currentTimeMillis();
     }
+
+    /**
+     * 提前多少秒就把凭证当作过期去重登。
+     * <p>
+     * 取 10 分钟：一轮签到里，令牌从被读到被用要经过探活、取时间戳、提交签到三步，
+     * 正常几秒内完成；留 10 分钟能覆盖站点慢响应，又不会让一个还剩 9 分钟的好凭证被白白丢弃。
+     */
+    static final long EXPIRY_MARGIN_SECONDS = 600L;
 
     /** 解 JWT 的 exp（秒）；不是三段式 JWT 或解不出来返回 -1。 */
     static long tokenExpiresAt(String token) {

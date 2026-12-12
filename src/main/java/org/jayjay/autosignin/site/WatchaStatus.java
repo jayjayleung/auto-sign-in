@@ -236,9 +236,16 @@ final class WatchaStatus {
         }
 
         // ===== 总体判定 =====
+        // 三种「有事」要分开说，否则看板会自相矛盾：
+        //   FAILED   —— 签到本身没成，说「本次签到失败」；
+        //   PARTIAL  —— 签到成了、后续动作真失败，说「签到成功，但某项没做完」；
+        //   RESTRICTED —— 站点明确挡住（禁言/警告），卡片里已有具体描述。
         if (result == SiteResult.FAILED) {
             bad = true;
             builder.problem("本次签到失败");
+        } else if (result == SiteResult.PARTIAL) {
+            bad = true;
+            builder.problem("签到成功，但有一项没做完");
         }
         if (result == SiteResult.RESTRICTED && !warn && !bad) {
             // 站点处罚卡已经给了更具体的问题描述时不再重复；否则至少标成有提示。
@@ -254,6 +261,7 @@ final class WatchaStatus {
         return builder.level(overall)
                 .applied(!disabled)
                 .headline(disabled ? "已按配置关闭"
+                        : result == SiteResult.PARTIAL ? "部分未完成"
                         : bad ? "需要处理"
                         : muteActiveNow(stateDir) ? "站点禁言中"
                         : warnActiveNow(stateDir) ? "站点警告停写中"

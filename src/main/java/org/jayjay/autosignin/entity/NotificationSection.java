@@ -48,8 +48,13 @@ public class NotificationSection {
                 && blocks.stream().anyMatch(block -> block != null && !block.isBlank());
     }
 
-    /** 本次是否失败；判空的旧数据按成功处理。 */
+    /**
+     * 本次是否算异常，用于推送标题与运行记录的异常数。
+     * <p>
+     * 包含 {@link SiteResult#PARTIAL}：签到成功但猹评/发帖真的失败了，也要在标题里体现，
+     * 否则「标题 0 异常」与正文里的「任务结果：未完成」又互相矛盾——那正是这次要修的毛病。
+     */
     public boolean failed() {
-        return result == SiteResult.FAILED;
+        return result == SiteResult.FAILED || result == SiteResult.PARTIAL;
     }
 }

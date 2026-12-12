@@ -76,8 +76,19 @@ public class WatchaCheckInTaskTest {
     private final AtomicReference<String> replyBody = new AtomicReference<>();
     /** 非空时，站内通知接口返回一条正文与它相同的警告推送。 */
     private volatile String warningNotice = "";
-    /** 警告推送的时间，默认是线上 12-03 那条的真实时刻。 */
-    private volatile String warningCreatedAt = "2026-12-03T13:13:09.122Z";
+    /** 警告推送的时间。默认取「一小时前」，不能用固定日期：停写期只有 7 天，写死的日期过几天就失效。 */
+    private volatile String warningCreatedAt = defaultWarningCreatedAt();
+
+    /**
+     * 默认的警告时间：真实时刻减一小时。
+     * <p>
+     * 以前写死 {@code 2026-12-03}（线上那条的真实时刻），但停写期是从警告时间起算 7 天，
+     * 到了 12-10 之后这条「警告期内」的用例就自己变成了「警告已过期」，断言全线变红。
+     * 教训与 {@code RunHistory.record()} 那批测试相同：经过真实时钟的断言必须用相对日期。
+     */
+    private static String defaultWarningCreatedAt() {
+        return java.time.Instant.now().minusSeconds(3600).toString();
+    }
     private volatile int notificationStatus = 200;
     private final AtomicInteger notificationRequests = new AtomicInteger();
     private volatile String aiMode = "ok";
@@ -96,6 +107,29 @@ public class WatchaCheckInTaskTest {
     private final AtomicInteger questFetches = new AtomicInteger();
     private final AtomicInteger reviewRequests = new AtomicInteger();
     private final AtomicInteger reviewPosts = new AtomicInteger();
+    /** refresh_token 换令牌被调用了几次。 */
+    private final AtomicInteger refreshRequests = new AtomicInteger();
+    /** 每次换令牌的请求体，用来核对带的是不是 refresh_token。 */
+    private final List<String> refreshBodies = Collections.synchronizedList(new ArrayList<String>());
+    /** 为真时换令牌接口返回 401，模拟 refresh_token 也失效。 */
+    private volatile boolean refreshFail;
+    /** 已经签发过几个 access_token，用来确认「换过」而不是「一直用同一个」。 */
+    private final AtomicInteger tokenIssued = new AtomicInteger();
+    /** 提交猹评时实际带的 Authorization，用来核对换令牌后用的确实是新值。 */
+    private final AtomicReference<String> reviewAuth = new AtomicReference<>();
+    /** 为真时，带已过期 JWT 的提交返回 401「用户未登录或令牌无效」，与线上语义一致。 */
+    private volatile boolean rejectExpiredJwt;
+    /**
+     * 登录/换令牌时签发的 access_token 寿命（秒）。
+     * <p>
+     * 小于等于 0 时沿用原来的非 JWT 字面量 token（既有用例都靠它，行为不变）；
+     * 给正数就签发一个真的 JWT，用来验证「令牌快过期时提交前会自动换新的」。
+     */
+    private volatile int accessTokenTtlSeconds = 0;
+    /** 换令牌接口签发的新令牌寿命（秒）；默认两小时，足够跑完一轮。 */
+    private volatile int refreshedTokenTtlSeconds = 7200;
+    /** 还要拒收几次猹评提交（无条件 401），用来验证「401 后换令牌重试一次」。 */
+    private final AtomicInteger rejectReviewPosts = new AtomicInteger();
     private final AtomicInteger mirrorCalls = new AtomicInteger();
     private final AtomicReference<String> reviewBody = new AtomicReference<>();
     private final AtomicInteger discussRequests = new AtomicInteger();
@@ -138,12 +172,21 @@ public class WatchaCheckInTaskTest {
         replyPosts.set(0);
         replyBody.set(null);
         warningNotice = "";
-        warningCreatedAt = "2026-12-03T13:13:09.122Z";
+        warningCreatedAt = defaultWarningCreatedAt();
         notificationStatus = 200;
         notificationRequests.set(0);
         aiMode = "ok";
         reviewPosts.set(0);
         reviewRequests.set(0);
+        refreshRequests.set(0);
+        refreshBodies.clear();
+        refreshFail = false;
+        tokenIssued.set(0);
+        reviewAuth.set(null);
+        rejectExpiredJwt = false;
+        accessTokenTtlSeconds = 0;
+        refreshedTokenTtlSeconds = 7200;
+        rejectReviewPosts.set(0);
         mirrorCalls.set(0);
         reviewBody.set(null);
         myReviewExists = false;
@@ -169,6 +212,7 @@ public class WatchaCheckInTaskTest {
         claimPaths.clear();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/v2/auth/signin", this::handleLogin);
+        server.createContext("/api/v2/auth/access-token", this::handleRefreshToken);
         server.createContext("/api/v2/users/me", this::handleUser);
         server.createContext("/api/v2/checkins/today", this::handleToday);
         server.createContext("/api/v2/checkins", this::handleCheckIn);
@@ -577,8 +621,11 @@ public class WatchaCheckInTaskTest {
 
         task.run();
 
-        assertEquals("真实异常要计入，否则异常数永远是 0", SiteResult.FAILED,
+        assertEquals("签到成功但后续任务真的失败了，要计入异常（PARTIAL），"
+                        + "不能报成「本次签到失败」——那是文案撒谎", SiteResult.PARTIAL,
                 task.getNotificationSection().getResult());
+        assertTrue("要计入异常数，否则推送标题又会写 0 个异常",
+                task.getNotificationSection().failed());
         assertTrue(task.getMessageBlocks().toString().contains("任务结果：未完成"));
     }
 
@@ -667,8 +714,12 @@ public class WatchaCheckInTaskTest {
                 java.nio.charset.StandardCharsets.UTF_8);
         assertTrue("要记下通知 id：" + saved, saved.contains("8001"));
         assertTrue("要记下站点原文：" + saved, saved.contains("疑似 AI 生成"));
-        // 停写期从警告发出那一刻起算 7 天，不是从读到那天起算。
-        assertTrue("要按警告时间算到期：" + saved, saved.contains("2026-12-10"));
+        // 停写期从警告发出那一刻起算 7 天，不是从读到那天起算：
+        // 这里按警告时间推算，写死日期会在停写期结束后自己失效。
+        String expectedUntil = java.time.LocalDate.parse(warningCreatedAt.substring(0, 10))
+                .plusDays(org.jayjay.autosignin.task.WatchaWarning.WINDOW_DAYS).toString();
+        assertTrue("要按警告时间算到期（应含 " + expectedUntil + "）：" + saved,
+                saved.contains(expectedUntil));
     }
 
     @Test
@@ -1698,6 +1749,94 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, discussRequests.get());
     }
 
+    // ==================== 令牌续期（15 分钟令牌 vs 25 分钟延迟） ====================
+
+    /**
+     * 线上实况：access_token 只有 15 分钟（iat→exp 恰好 900 秒），而猹评随机延迟最长 25 分钟。
+     * 2026-12-12 那条失败就是提交时令牌已过期 9 分 13 秒，站点回「用户未登录或令牌无效」。
+     * 这里让登录签发的令牌只剩 60 秒（落在 120 秒余量内），验证提交前会自动换新令牌。
+     */
+    @Test
+    public void 令牌快过期时提交前自动换新() {
+        accessTokenTtlSeconds = 60;
+        refreshFail = false;
+        // 站点真的会拒收过期令牌，否则「有没有换」在测试里测不出来。
+        rejectExpiredJwt = true;
+
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("快过期就该换令牌，实际一次都没换", 1, refreshRequests.get());
+        assertEquals("换到新令牌后猹评应当提交成功", 1, reviewPosts.get());
+        assertTrue("请求体里要带 refresh_token 字段：" + refreshBodies,
+                refreshBodies.get(0).contains("refresh_token"));
+        String auth = reviewAuth.get() == null ? "" : reviewAuth.get();
+        assertTrue("提交时应当用新令牌，实际：" + auth, auth.startsWith("Bearer "));
+        assertEquals("签到成功、猹评也成功，不该报异常", SiteResult.OK,
+                task.getNotificationSection().getResult());
+    }
+
+    /**
+     * 兜底路径：本地判断放过去了（时钟偏差、请求恰好卡在过期那一刻），服务端仍回 401。
+     * 这时强制换一次令牌再重试，不能白丢一条猹评。
+     */
+    @Test
+    public void 服务端判令牌无效时换新令牌重试一次() {
+        // 非 JWT 的令牌让本地判断直接跳过，只留下「被拒后重试」这一条路径。
+        accessTokenTtlSeconds = 0;
+        rejectReviewPosts.set(1);
+
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("被拒后应当换一次令牌", 1, refreshRequests.get());
+        assertEquals("重试应当让猹评最终发出去", 1, reviewPosts.get());
+        assertEquals("不该因为一次 401 就判失败", SiteResult.OK,
+                task.getNotificationSection().getResult());
+    }
+
+    /**
+     * refresh_token 也换不到（已过期或被吊销）时，不能假装成功：要如实标成「签到成功但某项没做完」。
+     */
+    @Test
+    public void 换不到令牌时如实报部分未完成() {
+        accessTokenTtlSeconds = 0;
+        refreshFail = true;
+        rejectReviewPosts.set(1);
+
+        Map<String, String> environment = accountWithAi();
+        environment.put("WATCHA_PUBLISH_POST", "false");
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+        environment.put("WATCHA_PUBLISH_REVIEW", "true");
+        environment.put("WATCHA_REVIEW_FORCE", "true");
+        environment.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        environment.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+
+        WatchaCheckInTask task = questTask(environment);
+        task.run();
+
+        assertEquals("换不到令牌就不该发出猹评", 0, reviewPosts.get());
+        assertEquals("签到成功、猹评失败，应当是 PARTIAL 而不是「签到失败」",
+                SiteResult.PARTIAL, task.getNotificationSection().getResult());
+        assertTrue("要计入异常数", task.getNotificationSection().failed());
+    }
+
     private static final String PRODUCT_7 = "面向科研人员。提供深度检索，还没写清推荐依据。";
     private static final String PRODUCT_8 = "面向排盘学习者。重点是时间规则，没有写明起算日期。";
     private static final String POST_TITLE = "时间规则从哪一天起算";
@@ -1802,7 +1941,69 @@ public class WatchaCheckInTaskTest {
             json(exchange, loginStatus, "{\"statusCode\":" + loginStatus + ",\"message\":\"" + loginMessage + "\"}");
             return;
         }
-        json(exchange, 200, "{\"statusCode\":200,\"data\":{\"access_token\":\"login-token\",\"refresh_token\":\"refresh-token\"}}");
+        json(exchange, 200, "{\"statusCode\":200,\"data\":{\"access_token\":\"" + accessToken()
+                + "\",\"refresh_token\":\"refresh-token\"}}");
+    }
+
+    /**
+     * refresh_token 换令牌。真站点换过一次不会轮换 refresh_token（实测响应里的值与请求相同），
+     * 这里照这个行为模拟；{@link #refreshFail} 为真时模拟换令牌失败。
+     */
+    private void handleRefreshToken(HttpExchange exchange) throws IOException {
+        String body = readBody(exchange);
+        refreshRequests.incrementAndGet();
+        refreshBodies.add(body);
+        if (refreshFail) {
+            json(exchange, 401, "{\"statusCode\":401,\"message\":\"刷新令牌失败\"}");
+            return;
+        }
+        json(exchange, 200, "{\"statusCode\":200,\"data\":{\"access_token\":\""
+                + token(refreshedTokenTtlSeconds, "refresh")
+                + "\",\"refresh_token\":\"refresh-token\",\"token_type\":\"access\"}}");
+    }
+
+    /**
+     * 登录时该发的 access_token。
+     * <p>
+     * {@link #accessTokenTtlSeconds} 为 0 时沿用固定的字面量（既有用例都按它断言，
+     * 那种 token 不是 JWT，续期逻辑会主动跳过，行为与改动前一致）。
+     * 给正数则签发一个真 JWT，寿命就是那个秒数，用来驱动「快过期就换新的」这条路径。
+     */
+    private String accessToken() {
+        if (accessTokenTtlSeconds <= 0) {
+            return "login-token";
+        }
+        return token(accessTokenTtlSeconds, "login");
+    }
+
+    private String token(int ttlSeconds, String kind) {
+        tokenIssued.incrementAndGet();
+        return watchaJwt(ttlSeconds, kind);
+    }
+
+    /** 造一个只有 payload 有意义的三段式 JWT；本地与测试都只读 exp，不校验签名。 */
+    private static String watchaJwt(int expiresInSeconds, String kind) {
+        java.util.Base64.Encoder encoder = java.util.Base64.getUrlEncoder().withoutPadding();
+        String header = encoder.encodeToString("{\"alg\":\"HS256\"}".getBytes(StandardCharsets.UTF_8));
+        long exp = System.currentTimeMillis() / 1000L + expiresInSeconds;
+        String payload = encoder.encodeToString(("{\"id\":10174946,\"kind\":\"" + kind
+                + "\",\"exp\":" + exp + "}").getBytes(StandardCharsets.UTF_8));
+        return header + "." + payload + ".signature";
+    }
+
+    /**
+     * 请求头里的令牌是不是已经过期（或解不出 exp）。
+     * <p>
+     * 用来模拟服务端真正会拒收过期令牌，而不是「随便什么令牌都放行」——
+     * 否则「有没有换令牌」这件事在测试里根本测不出来。
+     */
+    private static boolean expiredJwt(String authorization) {
+        if (authorization == null) {
+            return true;
+        }
+        String token = authorization.replaceFirst("(?i)^Bearer\\s+", "").trim();
+        long expiresAt = WatchaSession.expiresAt(token);
+        return expiresAt <= 0 ? token.startsWith("expired-") : expiresAt <= System.currentTimeMillis() / 1000L;
     }
 
     private void handleUser(HttpExchange exchange) throws IOException {
@@ -1949,6 +2150,21 @@ public class WatchaCheckInTaskTest {
         if (path.contains("/reviews")) {
             reviewRequests.incrementAndGet();
             if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                String auth = exchange.getRequestHeaders().getFirst("Authorization");
+                reviewAuth.set(auth);
+                // 线上语义：令牌过期后提交返回 401「用户未登录或令牌无效」。
+                // 打开这个开关后，用例就能区分「真的换了令牌」与「只是没报错」。
+                if (rejectExpiredJwt && expiredJwt(auth)) {
+                    json(exchange, 401, "{\"statusCode\":401,\"code\":\"UNAUTHORIZED\","
+                            + "\"message\":\"用户未登录或令牌无效\"}");
+                    return;
+                }
+                // 无条件拒收前 N 次：验证「401 后换令牌重试一次」这条兜底路径。
+                if (rejectReviewPosts.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0) {
+                    json(exchange, 401, "{\"statusCode\":401,\"code\":\"UNAUTHORIZED\","
+                            + "\"message\":\"用户未登录或令牌无效\"}");
+                    return;
+                }
                 if (!reviewRejectMessage.isEmpty()) {
                     // 线上实况：提交猹评时站点返回「你已被监猹委封禁，解封时间 …」。
                     json(exchange, 403, JSONUtil.createObj()

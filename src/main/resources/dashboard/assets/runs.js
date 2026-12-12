@@ -138,6 +138,11 @@ function sectionPill(status) {
     if (status === 'FAILED') {
         return pill('失败', 'bad');
     }
+    // 签到成功、但猹评/发帖某项真失败：说成「失败」会让正文里的「签到成功」自相矛盾，
+    // 说成「正常」又会漏掉真异常，所以单列一种。
+    if (status === 'PARTIAL') {
+        return pill('部分未完成', 'bad');
+    }
     if (status === 'RESTRICTED') {
         return pill('受限', 'warn');
     }
