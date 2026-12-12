@@ -148,4 +148,100 @@ public class WatchaBrowserTransportTest {
         Files.write(chrome.toPath(), new byte[]{0x7f});
         assertTrue("测试需要可执行位", chrome.setExecutable(true) || chrome.canExecute());
     }
+
+    // ==================== 跨容器的单实例锁清理 ====================
+
+    /** 造一个符号链接，用来模拟 Chrome 写出的锁。 */
+    private File makeLink(File profile, String name, String target) throws Exception {
+        File link = new File(profile, name);
+        Files.deleteIfExists(link.toPath());
+        Files.createSymbolicLink(link.toPath(), java.nio.file.Paths.get(target));
+        return link;
+    }
+
+    /** 造一套完整的三件套锁，socket 指向一个不存在的路径（模拟上一个容器已经没了）。 */
+    private void makeDeadLocks(File profile) throws Exception {
+        File gone = new File(folder.getRoot(), "no-such-dir/SingletonSocket");
+        makeLink(profile, "SingletonLock", "56aaaf439b0d-405");
+        makeLink(profile, "SingletonCookie", "13471238196646259219");
+        makeLink(profile, "SingletonSocket", gone.getAbsolutePath());
+    }
+
+    @Test
+    public void socket已不存在时清掉三个锁() throws Exception {
+        // 线上实况：锁属于 11-28 那个容器，socket 指向旧容器 /tmp 下的路径，
+        // 在本容器里根本不存在，所以是死锁，可以安全清掉。
+        File profile = folder.newFolder("dead-locks");
+        makeDeadLocks(profile);
+
+        java.util.List<String> removed = WatchaBrowserTransport.releaseStaleProfileLock(profile);
+
+        assertEquals("三个锁都要清掉：" + removed, 3, removed.size());
+        // 必须用 isSymbolicLink 而不是 exists：这些链接是悬空的，
+        // Files.exists 默认跟随链接，无论删没删都返回 false，那样等于什么都没验。
+        assertFalse("SingletonLock 还挂着", Files.isSymbolicLink(new File(profile, "SingletonLock").toPath()));
+        assertFalse("SingletonCookie 还挂着", Files.isSymbolicLink(new File(profile, "SingletonCookie").toPath()));
+        assertFalse("SingletonSocket 还挂着", Files.isSymbolicLink(new File(profile, "SingletonSocket").toPath()));
+    }
+
+    @Test
+    public void socket还在时不碰锁() throws Exception {
+        // socket 还在说明锁的主人可能就是本容器里正在跑的 Chrome，
+        // 清掉会破坏它的单实例互斥，反而制造两个 Chrome 抢同一个 profile。
+        File profile = folder.newFolder("alive-locks");
+        File alive = new File(folder.getRoot(), "alive/SingletonSocket");
+        assertTrue(alive.getParentFile().mkdirs());
+        Files.write(alive.toPath(), new byte[0]);
+        makeLink(profile, "SingletonLock", "current-host-405");
+        makeLink(profile, "SingletonSocket", alive.getAbsolutePath());
+
+        java.util.List<String> removed = WatchaBrowserTransport.releaseStaleProfileLock(profile);
+
+        assertTrue("锁还活着就不该清：" + removed, removed.isEmpty());
+        assertTrue("锁要原样留着",
+                Files.isSymbolicLink(new File(profile, "SingletonLock").toPath()));
+    }
+
+    @Test
+    public void 缺少socket链接时不去猜() throws Exception {
+        // 判定依据是 socket 路径，没有它就无法判断锁是不是死的，交给 Chrome 自己处理。
+        File profile = folder.newFolder("no-socket");
+        makeLink(profile, "SingletonLock", "56aaaf439b0d-405");
+
+        assertTrue(WatchaBrowserTransport.releaseStaleProfileLock(profile).isEmpty());
+        assertTrue("没有依据时不能动锁",
+                Files.isSymbolicLink(new File(profile, "SingletonLock").toPath()));
+    }
+
+    @Test
+    public void socket是相对路径时不去猜() throws Exception {
+        // 相对路径依赖工作目录，无法据此判断主人是否还在。
+        File profile = folder.newFolder("relative-socket");
+        makeLink(profile, "SingletonLock", "56aaaf439b0d-405");
+        makeLink(profile, "SingletonSocket", "SingletonSocket");
+
+        assertTrue(WatchaBrowserTransport.releaseStaleProfileLock(profile).isEmpty());
+        assertTrue(Files.isSymbolicLink(new File(profile, "SingletonLock").toPath()));
+    }
+
+    @Test
+    public void 普通文件不当成锁去删() throws Exception {
+        // 安全边界：万一某个实现把锁写成了真文件，宁可让 Chrome 自己报错，
+        // 也不能误删这个挂载进来的持久化目录里的数据。
+        File profile = folder.newFolder("regular-file-profile");
+        File lock = new File(profile, "SingletonLock");
+        Files.write(lock.toPath(), "56aaaf439b0d-405".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        assertTrue(WatchaBrowserTransport.releaseStaleProfileLock(profile).isEmpty());
+        assertTrue("普通文件必须留着", lock.isFile());
+        assertEquals("56aaaf439b0d-405", new String(Files.readAllBytes(lock.toPath()),
+                java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void 目录不存在时不报错() {
+        assertTrue(WatchaBrowserTransport.releaseStaleProfileLock(null).isEmpty());
+        assertTrue(WatchaBrowserTransport.releaseStaleProfileLock(
+                new File(folder.getRoot(), "no-such-profile")).isEmpty());
+    }
 }

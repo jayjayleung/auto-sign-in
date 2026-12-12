@@ -20,6 +20,8 @@ import com.ruiyun.jvppeteer.cdp.entities.Protocol;
 import com.ruiyun.jvppeteer.common.PuppeteerLifeCycle;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -114,6 +116,106 @@ final class WatchaBrowserTransport implements AutoCloseable {
         return null;
     }
 
+    /** Chrome 放在 profile 根目录的三个单实例锁，都是符号链接。 */
+    private static final String[] PROFILE_LOCK_FILES = {
+            "SingletonLock", "SingletonCookie", "SingletonSocket"};
+
+    /**
+     * 清掉「上一个容器」遗留的 Chrome 单实例锁。
+     * <p>
+     * <b>问题</b>：{@code SingletonLock} 的内容是 {@code <hostname>-<pid>}。Chrome 启动时比对
+     * hostname：相同就去连旧 socket，进程已死则删锁重来（能自愈）；<b>不同</b>就判定
+     * 「这个 profile 正在另一台电脑上使用」，拒绝启动，且永不自愈。
+     * <p>
+     * {@code watcha-browser} 是宿主机挂载目录，跨容器重建一直保留，而容器没固定 hostname，
+     * 于是 2026-11-28 重建之后锁永远指向旧容器（{@code 56aaaf439b0d-405}），
+     * 从 11-29 起每天撞在这条永不自愈的分支上，一路回退 HTTP。
+     * <p>
+     * <b>怎么判断该不该清</b>：不去比对 hostname（那需要读环境变量或内核文件，都越过了项目的
+     * 配置读取边界），而是看锁里记的 socket 路径还在不在。{@code SingletonSocket} 指向
+     * 形如 {@code /tmp/org.chromium.Chromium.xxxx/SingletonSocket} 的绝对路径，那是锁主人
+     * 所在命名空间的 {@code /tmp}；它在本容器里不存在，就说明那个进程已经不在这台机器上了，
+     * 锁一定是死的。这条判断顺带也覆盖「同一容器里 Chrome 崩了但没清锁」。
+     * <p>
+     * <b>只删符号链接</b>，绝不碰普通文件或目录：万一某个实现把锁写成了真文件，宁可让 Chrome
+     * 自己报错，也不能误删这个持久化目录里的数据。
+     *
+     * @return 实际删掉的锁文件名；判断不了或锁还活着时返回空列表
+     */
+    static List<String> releaseStaleProfileLock(File userDataDir) {
+        List<String> removed = new ArrayList<String>();
+        if (userDataDir == null || !userDataDir.isDirectory()) {
+            return removed;
+        }
+        Path lock = new File(userDataDir, "SingletonLock").toPath();
+        Path socket = new File(userDataDir, "SingletonSocket").toPath();
+        if (!Files.isSymbolicLink(lock) || !Files.isSymbolicLink(socket)) {
+            // 缺锁或缺少判定依据：交给 Chrome 自己处理，不猜。
+            return removed;
+        }
+        String target;
+        try {
+            target = Files.readSymbolicLink(socket).toString();
+        } catch (Exception e) {
+            return removed;
+        }
+        if (!target.startsWith("/")) {
+            // 相对路径依赖工作目录，无法据此判断主人是否还在。
+            return removed;
+        }
+        if (new File(target).exists()) {
+            // socket 还在：锁的主人可能就是本容器里正在跑的 Chrome，动了会破坏它的单实例互斥。
+            return removed;
+        }
+        for (String name : PROFILE_LOCK_FILES) {
+            Path file = new File(userDataDir, name).toPath();
+            try {
+                if (Files.isSymbolicLink(file)) {
+                    Files.delete(file);
+                    removed.add(name);
+                }
+            } catch (Exception e) {
+                System.out.println("[观猹] 清理旧浏览器锁失败（" + name + "）："
+                        + StrUtil.maxLength(e.getMessage(), 80));
+            }
+        }
+        if (!removed.isEmpty()) {
+            System.out.println("[观猹] 清掉死掉的浏览器单实例锁：" + removed
+                    + "（它指向的 socket " + target + " 已不存在）");
+        }
+        return removed;
+    }
+
+    /** 组装启动参数。抽出来是为了「下载后重试」能复用同一份配置，避免两处各拼一遍。 */
+    private static LaunchOptions launchOptions(List<String> args, File profile, String executablePath) {
+        return LaunchOptions.builder()
+                .args(args)
+                .userDataDir(profile == null ? null : profile.getPath())
+                .defaultViewport(new Viewport(1440, 900))
+                .headless(true)
+                .protocol(Protocol.CDP)
+                .product(Product.Chrome)
+                .executablePath(executablePath)
+                .build();
+    }
+
+    /**
+     * 兜底：一个可用的 Chrome 都没有时下载，再用新路径启动。
+     * <p>
+     * 下载目标显式指到挂载点，否则又落回 {@code $PWD}（cron 下是 {@code /root}），重建容器就丢。
+     */
+    private static Browser downloadAndLaunch(List<String> args, File profile, Exception cause)
+            throws Exception {
+        RevisionInfo info = Puppeteer.downloadBrowser();
+        System.out.println("[观猹] 已下载浏览器：" + info);
+        File downloaded = findDownloadedChrome();
+        if (downloaded == null) {
+            // 下载成功但路径还是对不上：如实抛出，让上层回退 HTTP 并留下可排查的日志。
+            throw new IllegalStateException("浏览器下载后仍未找到可执行文件，root=" + browserRoot(), cause);
+        }
+        return Puppeteer.launch(launchOptions(args, profile, downloaded.getAbsolutePath()));
+    }
+
     /**
      * @param userDataDir 持久化的浏览器资料目录。传了以后 cookie、localStorage、浏览历史都留着，
      *                    下次运行还是同一个浏览器身份，不用每天重新登录。
@@ -128,38 +230,16 @@ final class WatchaBrowserTransport implements AutoCloseable {
         args.add("--lang=zh-CN");
         args.add("--no-first-run");
         args.add("--no-default-browser-check");
-        LaunchOptions options = LaunchOptions.builder()
-                .args(args)
-                .userDataDir(StrUtil.isBlank(userDataDir) ? null : userDataDir)
-                .defaultViewport(new Viewport(1440, 900))
-                .headless(true)
-                .protocol(Protocol.CDP)
-                .product(Product.Chrome)
-                .executablePath(executablePathOrNull())
-                .build();
+        File profile = StrUtil.isBlank(userDataDir) ? null : new File(userDataDir);
+        // 容器重建后 hostname 会变，旧容器遗留的单实例锁会让 Chrome 认为 profile 被别的电脑占用，
+        // 从而拒绝启动且永不自愈。启动前先清一次死锁，这是唯一需要的补救。
+        releaseStaleProfileLock(profile);
+        LaunchOptions options = launchOptions(args, profile, executablePathOrNull());
         Browser browser;
         try {
             browser = Puppeteer.launch(options);
         } catch (Exception e) {
-            // 真的一个都没有才下载。下载目标要显式指定到挂载点，
-            // 否则又落回 $PWD（cron 下是 /root），重建容器就丢。
-            RevisionInfo info = Puppeteer.downloadBrowser();
-            System.out.println("[观猹] 已下载浏览器：" + info);
-            File downloaded = findDownloadedChrome();
-            if (downloaded == null) {
-                // 下载成功但路径还是对不上：如实抛出，让上层回退 HTTP 并留下可排查的日志。
-                throw new IllegalStateException("浏览器下载后仍未找到可执行文件，root=" + browserRoot(), e);
-            }
-            options = LaunchOptions.builder()
-                    .args(args)
-                    .userDataDir(StrUtil.isBlank(userDataDir) ? null : userDataDir)
-                    .defaultViewport(new Viewport(1440, 900))
-                    .headless(true)
-                    .protocol(Protocol.CDP)
-                    .product(Product.Chrome)
-                    .executablePath(downloaded.getAbsolutePath())
-                    .build();
-            browser = Puppeteer.launch(options);
+            browser = downloadAndLaunch(args, profile, e);
         }
         Page page = browser.newPage();
         // 用浏览器自己的版本号，只把 HeadlessChrome 换成 Chrome。
