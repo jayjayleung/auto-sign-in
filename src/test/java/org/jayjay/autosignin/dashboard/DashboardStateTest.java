@@ -347,7 +347,12 @@ public class DashboardStateTest {
                         Collections.singletonList(MessageBlock.text("签到成功")), SiteResult.OK),
                 new NotificationSection("TiDB 签到",
                         Collections.singletonList(MessageBlock.text("登录失败")), SiteResult.FAILED));
-        RunHistory.record(instanceDir, sections, Instant.now(), Instant.now().plusSeconds(30));
+        // 用「今天固定时刻」而不是 Instant.now()：本用例要断言这条记录算今天，
+        // 而 now + 30 秒在零点前 30 秒内会落到明天，isToday 变 false。
+        // 这个窗口一分钟都不到，但线上 CI 每天跑一次，迟早会撞上。
+        java.time.ZonedDateTime start = LocalDate.now(SHANGHAI).atStartOfDay(SHANGHAI)
+                .plusHours(12);
+        RunHistory.record(instanceDir, sections, start.toInstant(), start.plusSeconds(30).toInstant());
 
         JSONObject overview = state.overview();
         JSONObject totals = overview.getJSONObject("totals");
