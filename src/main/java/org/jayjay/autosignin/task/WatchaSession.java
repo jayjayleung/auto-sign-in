@@ -56,7 +56,9 @@ final class WatchaSession {
                     .set("refresh_token", refreshToken)
                     .set("saved_at", System.currentTimeMillis());
             // 会话文件等于密码：写到一半被 kill 会让下次登录拿到坏 JSON 而误判为「无会话」。
-            StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString());
+            // 用 secret 版写入：原子改名之外还要把权限收成 0600，
+            // 否则默认 umask 会建出 0644，同机任何用户都能读到 refresh_token。
+            StateStore.of(file.toPath().getParent()).writeAtomicSecret(file.toPath(), json.toString());
         } catch (Exception e) {
             System.out.println("[观猹] 会话写入失败：" + StrUtil.maxLength(e.getMessage(), 100));
         }

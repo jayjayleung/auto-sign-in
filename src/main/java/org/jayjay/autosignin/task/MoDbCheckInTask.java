@@ -227,10 +227,38 @@ public class MoDbCheckInTask extends CheckInTask {
             if (StrUtil.isBlank(str)) {
                 throw new IllegalStateException("签到响应缺少 operateMessage");
             }
+            // 站点用 success 表达业务结果（登录接口也是这样），状态码之外还要看这个字段。
+            // 只认 401 的话，200 + success:false 会被当成签到成功写进通知，
+            // 而正文里却是失败文案——就是「状态说成功、文案说失败」那类自相矛盾的快照。
+            if (checkInBody.containsKey("success") && !Boolean.TRUE.equals(checkInBody.getBool("success"))) {
+                // 业务失败也可能是「登录后操作」这类鉴权问题，那种仍值得重登后重试一次。
+                if (isAuthMessage(str)) {
+                    return SignInOutcome.AUTH_FAILED;
+                }
+                System.err.println("[墨天轮] 签到失败：" + str);
+                addMessage("签到结果：", str);
+                return SignInOutcome.FAILED;
+            }
             System.out.println("[墨天轮] 签到结果：" + str);
             addMessage("签到结果：", str);
             return SignInOutcome.OK;
         }
+    }
+
+    /**
+     * 站点的失败文案是不是在说「你还没登录」。
+     * <p>
+     * 除了 HTTP 401，站点也可能用 200 + {@code success:false} 表达同一件事，文案是
+     * 「请登录后操作」这类中文提示。命中就当作凭证失效，走重登重试，
+     * 否则会把一次可自愈的过期当成真失败，白丢一天签到。
+     */
+    static boolean isAuthMessage(String message) {
+        String text = StrUtil.nullToEmpty(message);
+        if (text.isEmpty()) {
+            return false;
+        }
+        return text.contains("请登录") || text.contains("未登录")
+                || text.contains("登录后操作") || text.contains("凭证");
     }
 
     /** 签到这一步的结局，决定要不要重登重试、以及该不该标失败。 */

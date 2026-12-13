@@ -201,6 +201,38 @@ public final class StateStore {
         }
     }
 
+    /**
+     * 原子写，并把文件权限收成所有者可读写（等价于 0600）。
+     * <p>
+     * 用于会话、令牌这类等价于密码的文件。{@link #writeAtomic} 建出来的文件是进程默认 umask
+     * （实测 0644，同机任何用户都能读），而仓库约定这类文件「等价于凭证」。
+     * 非 POSIX 文件系统（Windows 本地调试）不支持权限位，忽略即可。
+     *
+     * @return 写入的文件；参数不全或失败时返回 null
+     */
+    public Path writeAtomicSecret(Path file, String text) {
+        Path written = writeAtomic(file, text);
+        if (written != null) {
+            restrictToOwner(written);
+        }
+        return written;
+    }
+
+    /** 把文件权限收成 0600；不支持或失败时静默跳过。 */
+    public static void restrictToOwner(Path file) {
+        if (file == null) {
+            return;
+        }
+        try {
+            java.util.Set<java.nio.file.attribute.PosixFilePermission> ownerOnly =
+                    java.util.EnumSet.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                            java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
+            Files.setPosixFilePermissions(file, ownerOnly);
+        } catch (Exception e) {
+            // 非 POSIX 文件系统不支持权限位，本地调试无需处理。
+        }
+    }
+
     /** 读整个文件为文本；不存在或读失败返回空串，不抛异常。 */
     public static String readText(Path file) {
         if (file == null || !Files.isRegularFile(file)) {

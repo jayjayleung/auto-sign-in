@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import cn.hutool.core.util.ArrayUtil;
 import cn.hutool.http.HttpRequest;
 import org.jayjay.autosignin.entity.MessageBlock;
+import org.jayjay.autosignin.entity.SiteResult;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -154,6 +155,10 @@ public class TiDbCheckInTaskTest {
                 + "要求：必须包含 csrftoken、ssid、uid 三项，之后重启容器", message);
         assertFalse("会话失效提示不应直接暴露服务端英文错误",
                 task.buildNotificationSection().toString().contains(TiDbCheckInTask.AUTH_FAILED_DETAIL));
+        // 2026-12-11 那次 Cookie 失效连续两天，看板仍显示「正常」：会话失效分支当时只
+        // addMessage 就 return，result 还是 OK。这条断言钉住「必须标失败」。
+        assertEquals("会话失效是失败，不能记成正常", SiteResult.FAILED,
+                task.getNotificationSection().getResult());
     }
 
     @Test

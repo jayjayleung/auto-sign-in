@@ -196,6 +196,35 @@ public class StateStoreTest {
         assertNull(StateStore.of(folder.getRoot().toPath()).writeAtomic(null, "x"));
     }
 
+    /**
+     * 会话、令牌这类文件等价于密码，权限必须是 0600。
+     * <p>
+     * 实测漏洞：观猹的 watcha-session.json 长期是 0644（进程默认 umask），
+     * 同机任何用户都能读到 refresh_token。墨天轮与西门子的会话文件是 0600，
+     * 只有走 writeAtomic 的这份漏了，所以把「收紧权限」做进写入入口本身。
+     */
+    @Test
+    public void 敏感文件写入后只有本人可读写() throws Exception {
+        Path root = folder.newFolder("state").toPath();
+        StateStore store = StateStore.of(root);
+        Path file = store.siteFile("watcha", "watcha-session.json");
+
+        Path written = store.writeAtomicSecret(file, "{\"refresh_token\":\"x\"}");
+
+        assertEquals(file, written);
+        assertEquals("{\"refresh_token\":\"x\"}", StateStore.readText(file));
+        try {
+            java.util.Set<java.nio.file.attribute.PosixFilePermission> permissions =
+                    Files.getPosixFilePermissions(file);
+            assertEquals("凭证文件只允许本人读写：" + permissions,
+                    java.util.EnumSet.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                            java.nio.file.attribute.PosixFilePermission.OWNER_WRITE),
+                    permissions);
+        } catch (UnsupportedOperationException e) {
+            // 非 POSIX 文件系统（Windows 本地调试）没有权限位，跳过。
+        }
+    }
+
     @Test
     public void 读不存在的文件返回空而不是抛异常() throws Exception {
         Path root = folder.newFolder("state").toPath();

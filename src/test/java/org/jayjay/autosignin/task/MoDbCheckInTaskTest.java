@@ -8,6 +8,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.jayjay.autosignin.entity.SiteResult;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -44,6 +45,19 @@ public class MoDbCheckInTaskTest {
     private volatile String checkInMessage = "签到成功，墨值 +5";
     /** 模拟站点在未认证时返回 200 + 空 body。 */
     private volatile boolean emptyDetailBody;
+    /**
+     * 还要让签到接口返回几次 401。
+     * <p>
+     * 用来复现 2026-12-12 那次断签：探活还能过（JWT 只剩 3 秒），提交签到时令牌已过期。
+     * 设 1 表示「第一次签到被拒、重登后成功」，设一个大数表示「重登后仍被拒」。
+     */
+    private final AtomicInteger rejectCheckIns = new AtomicInteger();
+    /**
+     * 签到响应的 {@code success} 字段；null 表示不输出该字段（既有用例的行为）。
+     * <p>
+     * 站点用 HTTP 200 + {@code success:false} 也能表达失败，只看状态码会把这种响应当成签到成功。
+     */
+    private volatile Boolean checkInSuccess;
 
     @Before
     public void setUp() throws IOException {
@@ -55,6 +69,8 @@ public class MoDbCheckInTaskTest {
         emptyDetailBody = false;
         signedCookie.set(null);
         detailAuth.set(null);
+        rejectCheckIns.set(0);
+        checkInSuccess = null;
         stateDir = Files.createTempDirectory("modb-test-state");
         // hutool 的 Cookie 仓库按主机共享且忽略端口，不清空会让相邻测试的 Cookie 串进来
         HttpRequest.getCookieManager().getCookieStore().removeAll();
@@ -142,6 +158,88 @@ public class MoDbCheckInTaskTest {
         assertEquals("本地已过期时不先发注定失败的探活请求", 1, loginRequests.get());
         assertEquals("唯一的 detail 请求应来自登录后的用户信息读取", 1, detailRequests.get());
         assertEquals("签到结果：签到成功，墨值 +5", task.getMessageBlocks().get(2).toString());
+    }
+
+    /**
+     * 2026-12-12 线上那次断签（连续 71 天断在最后一天）走的正是这条路径：
+     * 7 天有效期的 JWT 每天同一分钟跑，到期那天探活还能过（只剩 3 秒），提交签到就 401。
+     * 以前这里直接报「登录凭证已失效」等明天，白丢一天；现在要重登后重签一次。
+     */
+    /**
+     * 站点用 HTTP 200 + {@code success:false} 表达业务失败时，不能当成签到成功。
+     * <p>
+     * 只认 401 的写法会把它记成「签到结果：<失败文案>」却把状态标成 OK，
+     * 于是推送标题说「无异常」、正文说失败，和 2026-12-12 那次是同一类矛盾。
+     */
+    @Test
+    public void treatsBusinessFailureAsFailed() {
+        checkInSuccess = Boolean.FALSE;
+        checkInMessage = "今日签到名额已用完";
+        // 先放一份可用会话，这样登录次数只反映「有没有重登」，不含首次登录。
+        writeSession("user@example.com", VALID_TOKEN);
+        MoDbCheckInTask task = task(environment());
+
+        task.run();
+
+        assertEquals("不该重登：这跟凭证无关", 0, loginRequests.get());
+        assertEquals("只签一次", 1, checkInCalls.get());
+        assertTrue("要如实写出站点文案：" + task.getMessageBlocks(),
+                task.getMessageBlocks().toString().contains("今日签到名额已用完"));
+        assertEquals("业务失败必须标失败", SiteResult.FAILED,
+                task.getNotificationSection().getResult());
+    }
+
+    /**
+     * 200 + {@code success:false} 但文案是「请登录后操作」：仍然是凭证问题，
+     * 应当重登重试一次，而不是当成不可恢复的业务失败。
+     */
+    @Test
+    public void retriesWhenBusinessFailureSaysNotLoggedIn() {
+        checkInSuccess = Boolean.FALSE;
+        checkInMessage = "请登录后操作";
+        writeSession("user@example.com", VALID_TOKEN);
+        MoDbCheckInTask task = task(environment());
+
+        task.run();
+
+        assertEquals("认得出是凭证问题就该重登", 1, loginRequests.get());
+        assertEquals("重登后要再签一次", 2, checkInCalls.get());
+    }
+
+    @Test
+    public void relogsAndRetriesWhenCheckInReturns401() {
+        // 探活仍认这个 token，但签到接口已经拒了——模拟「两次请求之间刚好过期」。
+        rejectCheckIns.set(1);
+        writeSession("user@example.com", VALID_TOKEN);
+        MoDbCheckInTask task = task(environment());
+
+        task.run();
+
+        assertEquals("401 之后应当重新登录一次", 1, loginRequests.get());
+        assertEquals("重登后应当重新签到，而不是等明天", 2, checkInCalls.get());
+        assertEquals("签到结果：签到成功，墨值 +5", task.getMessageBlocks().get(2).toString());
+        assertEquals("签到真的成功了，不能标失败", SiteResult.OK,
+                task.getNotificationSection().getResult());
+    }
+
+    /**
+     * 重登之后仍然 401：这不是到期能解释的，要如实报失败并给可操作提示，
+     * 不能悄悄记成「今日已签到」让连续天数继续断下去。
+     */
+    @Test
+    public void reportsFailureWhenStillRejectedAfterRelogin() {
+        rejectCheckIns.set(99);
+        writeSession("user@example.com", VALID_TOKEN);
+        MoDbCheckInTask task = task(environment());
+
+        task.run();
+
+        assertEquals("重登后仍被拒，只重试一次", 1, loginRequests.get());
+        assertEquals(2, checkInCalls.get());
+        assertTrue("要说清是凭证无效：" + task.getMessageBlocks(),
+                task.getMessageBlocks().toString().contains("登录凭证无效"));
+        assertEquals("必须标成失败，否则连续天数会悄悄断掉而没人知道",
+                SiteResult.FAILED, task.getNotificationSection().getResult());
     }
 
     @Test
@@ -340,11 +438,20 @@ public class MoDbCheckInTaskTest {
     private void handleCheckIn(HttpExchange exchange) throws IOException {
         checkInCalls.incrementAndGet();
         signedCookie.set(exchange.getRequestHeaders().getFirst("Cookie"));
+        // 先看「这一次要被拒几次」：模拟令牌在探活与提交之间过期。
+        // 注意必须先于凭证比对，否则重登拿到同一个 token 时永远能过，测不出重签。
+        if (rejectCheckIns.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0) {
+            json(exchange, 401, "{\"operateMessage\":\"请登录后操作\",\"success\":false}");
+            return;
+        }
         if (!("Bearer " + acceptedToken).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
             json(exchange, 401, "{\"operateMessage\":\"请登录后操作\",\"success\":false}");
             return;
         }
-        json(exchange, 200, "{\"operateMessage\":\"" + checkInMessage + "\",\"success\":true}");
+        // 默认仍输出 success:true，保持既有用例的响应形状不变；
+        // 只有用例显式设成 FALSE 时才模拟业务失败。
+        String success = ",\"success\":" + (checkInSuccess == null ? Boolean.TRUE : checkInSuccess);
+        json(exchange, 200, "{\"operateMessage\":\"" + checkInMessage + "\"" + success + "}");
     }
 
     private static void json(HttpExchange exchange, int status, String body) throws IOException {
