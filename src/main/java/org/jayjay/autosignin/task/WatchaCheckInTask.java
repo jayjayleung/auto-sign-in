@@ -1585,16 +1585,23 @@ public class WatchaCheckInTask extends CheckInTask {
             return "";
         }
         String age = session.ageHours() >= 0 ? session.ageHours() + " 小时前" : "未知时间";
-        if (session.hasAccess() && tokenAlive(session.accessToken())) {
-            System.out.println("[观猹] 复用会话（" + age + "保存），不重新登录");
-            return attachBrowser(session);
+        if (session.hasAccess()) {
+            // 会话文件里的令牌是上一次运行签发的，正常已经过期（15 分钟寿命）。
+            // 先过 freshenIfNeeded 换一个再探活：直接用旧令牌探测必然 401，
+            // 而且换到的令牌必须接着用——早期写法在这里返回的是 session.accessToken()，
+            // 换令牌等于白换，2026-12-13 那轮签到失败就是这么来的（浏览器自检 401 → 全天 401）。
+            String token = freshenIfNeeded(session.accessToken());
+            if (StrUtil.isNotBlank(token) && tokenAlive(token)) {
+                System.out.println("[观猹] 复用会话（" + age + "保存），不重新登录");
+                return attachBrowser(browser, token, session.refreshToken());
+            }
         }
         if (session.hasRefresh()) {
             String fresh = refreshAccessToken(session.refreshToken());
             if (StrUtil.isNotBlank(fresh)) {
-                WatchaSession.of(fresh, session.refreshToken()).save(sessionFile);
+                adoptToken(fresh, session.refreshToken());
                 System.out.println("[观猹] 用 refresh_token 换了新令牌，不重新登录");
-                return attachBrowser(WatchaSession.of(fresh, session.refreshToken()));
+                return attachBrowser(browser, fresh, session.refreshToken());
             }
         }
         System.out.println("[观猹] 会话已失效，需要重新登录");
@@ -1602,25 +1609,25 @@ public class WatchaCheckInTask extends CheckInTask {
     }
 
     /** 浏览器模式下把缓存令牌灌进 localStorage，页面就是已登录状态。 */
-    private String attachBrowser(WatchaSession session) {
-        if (!optionEnabled(BROWSER_KEY, new MessageBlock())) {
-            return session.accessToken();
+    private String attachBrowser(boolean browser, String accessToken, String refreshToken) {
+        if (!browser) {
+            return accessToken;
         }
         try {
             browserTransport = WatchaBrowserTransport.open(baseUrl, browserProfile());
-            browserTransport.injectTokens(session.accessToken(), session.refreshToken());
+            browserTransport.injectTokens(accessToken, refreshToken);
             // 复用会话时也要自检一次：注入成功不代表浏览器里真的能读到数据
-            WatchaBrowserTransport.Result probe = browserTransport.get("/api/v2/users/me", session.accessToken());
+            WatchaBrowserTransport.Result probe = browserTransport.get("/api/v2/users/me", accessToken);
             System.out.println("[观猹] 浏览器通道自检：" + (probe.ok() ? "通过" : "失败 " + probe.describe()));
             if (!probe.ok()) {
                 browserTransport.close();
                 browserTransport = null;
             }
-            return session.accessToken();
+            return accessToken;
         } catch (Exception e) {
             System.out.println("[观猹] 浏览器启动失败，回退 HTTP：" + safeMessage(e.getMessage()));
             browserTransport = null;
-            return session.accessToken();
+            return accessToken;
         }
     }
 

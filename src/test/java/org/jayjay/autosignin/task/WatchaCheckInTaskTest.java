@@ -1837,6 +1837,45 @@ public class WatchaCheckInTaskTest {
         assertTrue("要计入异常数", task.getNotificationSection().failed());
     }
 
+    /**
+     * 复用会话的主路径：会话文件里的 access_token 是上一次运行签发的，正常已经过期。
+     * 必须「先换令牌，再用换到的令牌探活并开始签到」——2026-12-13 那轮就是在这里返回了旧令牌：
+     * 探活内部换了令牌却把结果丢掉，activeToken 被覆盖成过期值，接着 30 秒节流内所有请求
+     * 都带着过期令牌，签到、瓜子、任务进度全线 401「用户未登录或令牌无效」。
+     */
+    @Test
+    public void 过期会话先换令牌再用新令牌签到() throws Exception {
+        writeSessionFile(watchaJwt(-60, "expired"), "refresh-token");
+        refreshFail = false;
+        // 站点真的拒收过期令牌，否则「用的是新令牌还是旧令牌」在测试里区分不出来。
+        rejectExpiredJwt = true;
+
+        Map<String, String> environment = account();
+        environment.put("WATCHA_AUTO_REVIEW", "false");
+
+        WatchaCheckInTask task = task(environment);
+        task.run();
+
+        assertEquals("应当用 refresh_token 换一次令牌", 1, refreshRequests.get());
+        assertNull("换到令牌就不该再送密码登录", loginBody.get());
+        assertEquals(1, checkInRequests.get());
+        assertEquals("签到应当成功", SiteResult.OK, task.getNotificationSection().getResult());
+        assertTrue("要如实写出签到成功：" + task.getMessageBlocks(),
+                task.getMessageBlocks().toString().contains("签到结果：签到成功"));
+        assertFalse("不该出现未登录：" + task.getMessageBlocks(),
+                task.getMessageBlocks().toString().contains("未登录"));
+    }
+
+    /** 把会话文件按线上格式落盘，供「复用已有会话」的用例起步。 */
+    private void writeSessionFile(String accessToken, String refreshToken) throws Exception {
+        JSONObject session = JSONUtil.createObj()
+                .set("access_token", accessToken)
+                .set("refresh_token", refreshToken)
+                .set("saved_at", System.currentTimeMillis() - 86400000L);
+        java.nio.file.Files.write(new java.io.File(stateDir, "watcha-session.json").toPath(),
+                session.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
     private static final String PRODUCT_7 = "面向科研人员。提供深度检索，还没写清推荐依据。";
     private static final String PRODUCT_8 = "面向排盘学习者。重点是时间规则，没有写明起算日期。";
     private static final String POST_TITLE = "时间规则从哪一天起算";
@@ -2008,8 +2047,18 @@ public class WatchaCheckInTaskTest {
 
     private void handleUser(HttpExchange exchange) throws IOException {
         readBody(exchange);
-        authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
+        String auth = exchange.getRequestHeaders().getFirst("Authorization");
+        authorization.set(auth);
+        if (rejectExpiredJwt && expiredJwt(auth)) {
+            unauthorized(exchange);
+            return;
+        }
         json(exchange, 200, "{\"statusCode\":200,\"data\":{\"id\":10174946,\"nickname\":\"观猹用户\",\"username\":\"watcha-user\"}}");
+    }
+
+    /** 线上语义：令牌过期后任何鉴权请求都回 401「用户未登录或令牌无效」。 */
+    private void unauthorized(HttpExchange exchange) throws IOException {
+        json(exchange, 401, "{\"statusCode\":401,\"code\":\"UNAUTHORIZED\",\"message\":\"用户未登录或令牌无效\"}");
     }
 
     private void handleUserPosts(HttpExchange exchange) throws IOException {
@@ -2052,6 +2101,9 @@ public class WatchaCheckInTaskTest {
     private void handleToday(HttpExchange exchange) throws IOException {
         readBody(exchange);
         authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
+        if (authRejected(exchange)) {
+            return;
+        }
         int streak = checkedIn ? 4 : 3;
         json(exchange, 200, "{\"statusCode\":200,\"data\":{\"checked_in\":" + checkedIn + ",\"streak_days\":" + streak + "}}");
     }
@@ -2062,14 +2114,33 @@ public class WatchaCheckInTaskTest {
             json(exchange, 405, "{\"statusCode\":405,\"message\":\"method not allowed\"}");
             return;
         }
+        if (authRejected(exchange)) {
+            return;
+        }
         checkInRequests.incrementAndGet();
         checkedIn = true;
         authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
         json(exchange, 200, "{\"statusCode\":200,\"data\":{\"reward_count\":8,\"streak_days\":5}}");
     }
 
+    /**
+     * 线上所有鉴权接口共用一道网关：令牌一过期，读资料、签到、余额、任务进度统统 401。
+     * 打开 {@link #rejectExpiredJwt} 后照这个行为模拟，否则「复用会话时用的是新令牌还是旧令牌」
+     * 只在 /users/me 这一个接口上体现得出来，其它路径会假装正常。
+     */
+    private boolean authRejected(HttpExchange exchange) throws IOException {
+        if (rejectExpiredJwt && expiredJwt(exchange.getRequestHeaders().getFirst("Authorization"))) {
+            unauthorized(exchange);
+            return true;
+        }
+        return false;
+    }
+
     private void handleBalances(HttpExchange exchange) throws IOException {
         readBody(exchange);
+        if (authRejected(exchange)) {
+            return;
+        }
         int count = balanceRequests.incrementAndGet();
         if (balanceFailsAfterFirst && count > 1) {
             json(exchange, 500, "{\"statusCode\":500,\"message\":\"busy\"}");
