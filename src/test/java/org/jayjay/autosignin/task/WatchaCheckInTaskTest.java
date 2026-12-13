@@ -89,6 +89,23 @@ public class WatchaCheckInTaskTest {
     private static String defaultWarningCreatedAt() {
         return java.time.Instant.now().minusSeconds(3600).toString();
     }
+
+    /**
+     * 一个「属于今天（上海时区）」的过去时刻，用于构造站点处罚/警告的 since。
+     * <p>
+     * 不能直接写 {@code now - 1 小时}：凌晨 0 点刚过时它会落到昨天，
+     * 而 {@code WatchaRestriction.recordedToday()} 按日期比较，于是「禁言首日」的用例
+     * 走了「后续日子只给一行倒计时」的分支，断言 {@code 已被监猹委禁言} 就找不到。
+     * 这类失败只在零点后一小时内复现，很难复现也很难查。
+     *
+     * @return 今天 00:00 与「一小时前」中较晚的那个，保证落在今天以内
+     */
+    private static String sinceEarlierToday() {
+        java.time.Instant anHourAgo = java.time.Instant.now().minusSeconds(3600);
+        java.time.Instant startOfToday = java.time.LocalDate.now(org.jayjay.autosignin.util.Clock.SHANGHAI)
+                .atStartOfDay(org.jayjay.autosignin.util.Clock.SHANGHAI).toInstant();
+        return (anHourAgo.isAfter(startOfToday) ? anHourAgo : startOfToday).toString();
+    }
     private volatile int notificationStatus = 200;
     private final AtomicInteger notificationRequests = new AtomicInteger();
     private volatile String aiMode = "ok";
@@ -483,7 +500,7 @@ public class WatchaCheckInTaskTest {
         // 不接任务、不读产品、不生成文案，也不再等随机延迟。
         java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
                 ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
-                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(3600) + "\","
+                        + "\"since\":\"" + sinceEarlierToday() + "\","
                         + "\"until\":\"" + java.time.Instant.now().plusSeconds(86400) + "\"}")
                         .getBytes(java.nio.charset.StandardCharsets.UTF_8));
         Map<String, String> environment = accountWithAi();
@@ -511,7 +528,7 @@ public class WatchaCheckInTaskTest {
         // 领奖失败必须写进推送，否则用户看到的永远是「一切正常」。
         java.nio.file.Files.write(new java.io.File(stateDir, "watcha-restriction.json").toPath(),
                 ("{\"source\":\"site\",\"kind\":\"muted\",\"reason\":\"你已被监猹委封禁\","
-                        + "\"since\":\"" + java.time.Instant.now().minusSeconds(3600) + "\","
+                        + "\"since\":\"" + sinceEarlierToday() + "\","
                         + "\"until\":\"" + java.time.Instant.now().plusSeconds(86400) + "\"}")
                         .getBytes(java.nio.charset.StandardCharsets.UTF_8));
         product7Reviewed = true;

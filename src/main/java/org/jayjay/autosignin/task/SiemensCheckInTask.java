@@ -473,6 +473,9 @@ public class SiemensCheckInTask extends CheckInTask {
         } else {
             System.out.println("[西门子] 今日已签到");
         }
+        // 无论本轮刚签上还是进来时就已签过，都记下今天已签到：
+        // 看板据此显示「今日已签到」，而不是拿「每日任务跑过没有」当代理指标。
+        markSignedToday();
 
         Profile profile = loadProfile();
         Integer coinBefore = parseIntOrNull(profile.coin);
@@ -1736,6 +1739,43 @@ public class SiemensCheckInTask extends CheckInTask {
             return;
         }
         StateStore.of(stateDir()).writeAtomic(file, LocalDate.now(Clock.SHANGHAI).toString());
+    }
+
+    /**
+     * 今天是否已经签到过，用于看板「今日已签到」与头条显示。
+     * <p>
+     * 与 {@link #alreadyRanToday()} 严格分开：那个标记是 {@link #completeDailyTasks()}
+     * 的去重闸门，写进去就会让当天的每日任务一条都不做（防止重复发帖被判灌水）。
+     * 签到与每日任务是两件事——{@code SIEMENS_DAILY_TASKS=false} 时只签到不做任务，
+     * 那种情况下如果把签到记进 ran 标记，将来重新打开任务开关会整天被这道闸门挡掉。
+     */
+    boolean signedToday() {
+        Path file = signMarkerPath();
+        if (file == null || !Files.exists(file)) {
+            return false;
+        }
+        try {
+            return LocalDate.now(Clock.SHANGHAI).toString().equals(StateStore.readText(file).trim());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 记下今天已签到。日期口径与 {@link #signedToday()} 一致，都按北京时间。 */
+    void markSignedToday() {
+        Path file = signMarkerPath();
+        if (file == null) {
+            return;
+        }
+        StateStore.of(stateDir()).writeAtomic(file, LocalDate.now(Clock.SHANGHAI).toString());
+    }
+
+    private Path signMarkerPath() {
+        String username = environment == null ? null : environment.get(USERNAME_KEY);
+        if (StrUtil.isBlank(username)) {
+            return null;
+        }
+        return stateDir().resolve("siemens-signed-" + sha1Hex(username.trim()).substring(0, 12) + ".txt");
     }
 
     private Path challengeMarkerPath() {

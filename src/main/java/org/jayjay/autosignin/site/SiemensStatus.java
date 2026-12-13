@@ -53,9 +53,14 @@ final class SiemensStatus {
         boolean warn = false;
         boolean bad = false;
 
-        // ===== 每日任务标记 =====
-        String ranDate = StatusFiles.latestContent(stateDir, "siemens-ran-");
-        boolean ranToday = StatusFiles.today().equals(ranDate);
+        // ===== 签到与每日任务标记 =====
+        // 两个标记语义不同，不能互相代替：
+        //   siemens-signed-*  —— 今天签到过没有（看板头条看这个）
+        //   siemens-ran-*     —— 今天的每日任务跑过没有（同时是防止重复发帖的去重闸门）
+        // 以前只看 ran 标记，于是 SIEMENS_DAILY_TASKS=false 时「今日已执行」永远停在最后一次
+        // 做任务那天，天天误报「今日未执行」，而实际上每天签到都成功了。
+        String signedDate = StatusFiles.latestContent(stateDir, "siemens-signed-");
+        boolean signedToday = StatusFiles.today().equals(signedDate);
         String challengeDate = StatusFiles.latestContent(stateDir, "siemens-challenge-");
         Integer storyStreak = StatusFiles.integer(
                 StatusFiles.latestContent(stateDir, "siemens-story-streak-"));
@@ -66,13 +71,13 @@ final class SiemensStatus {
         if (disabled) {
             signFields.add(SiteStatus.Field.of("状态", "已按配置关闭", SiteStatus.Level.MUTE));
         } else {
-            signFields.add(SiteStatus.Field.of("今日已执行", ranToday ? "是" : "否",
-                    ranToday ? SiteStatus.Level.OK : SiteStatus.Level.WARN));
-            if (!ranToday) {
+            signFields.add(SiteStatus.Field.of("今日已签到", signedToday ? "是" : "否",
+                    signedToday ? SiteStatus.Level.OK : SiteStatus.Level.WARN));
+            if (!signedToday) {
                 warn = true;
             }
         }
-        signFields.add(SiteStatus.Field.of("最近执行", StrUtil.isBlank(ranDate) ? "—" : ranDate));
+        signFields.add(SiteStatus.Field.of("最近签到", StrUtil.isBlank(signedDate) ? "—" : signedDate));
         signFields.add(SiteStatus.Field.of("挑战日期", StrUtil.isBlank(challengeDate) ? "—" : challengeDate));
         if (storyStreak == null) {
             signFields.add(SiteStatus.Field.of("故事连败", "—", SiteStatus.Level.MUTE));
@@ -146,7 +151,8 @@ final class SiemensStatus {
         SiteStatus.Level overall = bad ? SiteStatus.Level.BAD : warn ? SiteStatus.Level.WARN
                 : disabled ? SiteStatus.Level.MUTE : SiteStatus.Level.OK;
         String headline = disabled ? "已按配置关闭"
-                : ranToday ? "今日已执行" : "今日未执行";
+                : result == SiteResult.FAILED ? "本次签到失败"
+                : signedToday ? "今日已签到" : "今日未签到";
         // 关闭是主动选择：级别仍是 MUTE（不算异常），但 applied=false 让它不参与实例级健康度。
         return builder.level(overall).applied(!disabled).headline(headline).build();
     }
@@ -222,7 +228,8 @@ final class SiemensStatus {
         }
     }
 
-    private static SiteStatus.Level lockLevelOf(String status) {        if ("locked".equals(status)) {
+    private static SiteStatus.Level lockLevelOf(String status) {
+        if ("locked".equals(status)) {
             return SiteStatus.Level.BAD;
         }
         if ("unlocked".equals(status)) {
