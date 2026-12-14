@@ -13,6 +13,13 @@ on:
     - cron: "11 23 * * *" # 北京时间上午07:11
   workflow_dispatch:
 
+concurrency:
+  group: auto-sign-in
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 env:
   MODB_USERNAME: ${{ secrets.MODB_USERNAME }}
   MODB_PASSWORD: ${{ secrets.MODB_PASSWORD }}
@@ -46,6 +53,13 @@ env:
   AI_BASE_URL: ${{ secrets.AI_BASE_URL }}
   AI_API_KEY: ${{ secrets.AI_API_KEY }}
   AI_MODEL: ${{ secrets.AI_MODEL }}
+  WATCHA_REVIEW_DRY_RUN: ${{ secrets.WATCHA_REVIEW_DRY_RUN }}
+  SITE_TIMEOUT_MINUTES: ${{ secrets.SITE_TIMEOUT_MINUTES }}
+  SIEMENS_STORY_POST: ${{ secrets.SIEMENS_STORY_POST }}
+  SIEMENS_DAILY_TASKS: ${{ secrets.SIEMENS_DAILY_TASKS }}
+  AI_NATIVE_SEARCH: ${{ secrets.AI_NATIVE_SEARCH }}
+  AI_MAX_TOKENS: ${{ secrets.AI_MAX_TOKENS }}
+  AI_FALLBACK_MODEL: ${{ secrets.AI_FALLBACK_MODEL }}
   EMAIL_USERNAME: ${{ secrets.EMAIL_USERNAME }}
   EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
   EMAIL_TO: ${{ secrets.EMAIL_TO }}
@@ -66,8 +80,60 @@ jobs:
         distribution: 'zulu'
         cache: maven
     - name: Build with Maven
-#      run: mvn -B package --file pom.xml
       run: mvn clean install --file pom.xml
 
-    - name: run with java 
-      run: java -jar target/auto-sign-in-0.0.1-SNAPSHOT.jar
+    - name: Check safety archive format
+      run: /usr/bin/python3 -B -m unittest discover -s .github/scripts
+
+    - name: Restore encrypted safety records
+      id: safety
+      if: env.WATCHA_PASSWORD != '' || env.SIEMENS_PASSWORD != ''
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/signin-safety.bin
+        key: signin-safety-v1-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: signin-safety-v1-
+
+    - name: Prepare isolated state
+      id: prepare
+      env:
+        SIGNIN_STATE_KEY: ${{ secrets.SIGNIN_STATE_KEY }}
+        MATCHED_KEY: ${{ steps.safety.outputs.cache-matched-key }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/signin-runtime"
+        if [[ -z "$WATCHA_PASSWORD" && -z "$SIEMENS_PASSWORD" ]]; then
+          exit 0
+        fi
+        if [[ ! "$SIGNIN_STATE_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+          echo "::warning::缺少有效的 SIGNIN_STATE_KEY，暂停自动发布"
+        elif [[ -n "$MATCHED_KEY" ]]; then
+          if /usr/bin/python3 .github/scripts/safety_state.py restore; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::安全状态无法恢复，本轮暂停自动发布并保留原有缓存"
+        elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          echo "::warning::手动运行未找到安全记录，本轮仅初始化，暂停自动发布"
+          echo "save=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::未找到安全记录，暂停自动发布。核实停写状态后手动运行一次以初始化"
+        fi
+        printf '%s\n' WATCHA_PUBLISH=false WATCHA_PUBLISH_POST=false WATCHA_PUBLISH_REVIEW=false SIEMENS_DAILY_TASKS=false >> "$GITHUB_ENV"
+
+    - name: Run check-ins
+      id: run
+      run: java -Djava.io.tmpdir="$RUNNER_TEMP/signin-runtime" -jar target/auto-sign-in-0.0.1-SNAPSHOT.jar
+
+    - name: Encrypt safety records
+      if: always() && steps.prepare.outputs.save == 'true' && steps.run.outcome != 'skipped'
+      id: pack
+      env:
+        SIGNIN_STATE_KEY: ${{ secrets.SIGNIN_STATE_KEY }}
+      run: /usr/bin/python3 .github/scripts/safety_state.py save
+
+    - name: Save encrypted safety records
+      if: always() && steps.pack.outcome == 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/signin-safety.bin
+        key: signin-safety-v1-${{ github.run_id }}-${{ github.run_attempt }}
