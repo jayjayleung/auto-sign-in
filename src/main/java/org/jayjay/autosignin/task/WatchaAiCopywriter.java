@@ -29,6 +29,11 @@ class WatchaAiCopywriter {
     private static final Pattern UNRESOLVED = Pattern.compile("(?:但是|还没|没有|不再)[^，。；]{2,16}");
     private static final Pattern BRACKET = Pattern.compile("【([^】]{2,12})】|「([^」]{2,12})」");
     private static final Pattern ENGLISH = Pattern.compile("[A-Za-z]{6,24}");
+    /** 产品名里括起来的那一半，例如「Flowmore (拂墨)」里的「拂墨」。 */
+    private static final Pattern ALIAS_BRACKET =
+            Pattern.compile("[(（\\[【「]([^)）\\]】」]{2,18})[)）\\]】」]");
+    /** 产品名里并列的几个叫法之间的分隔符。 */
+    private static final Pattern ALIAS_SEPARATOR = Pattern.compile("[\\s/|、,，·+]+");
     private static final Set<String> ENGLISH_STOP = new HashSet<String>(Arrays.asList(
             "there", "their", "these", "those", "which", "where", "about", "would", "could", "should",
             "other", "using", "based", "current", "currently", "however", "beyond", "within", "without",
@@ -484,16 +489,87 @@ class WatchaAiCopywriter {
     /**
      * 可引用材料。产品名本身就是最容易自然出现的词，先放进去；
      * 正文里提到产品名也算带上了材料，不该因为介绍里没重复产品名而判失败。
+     * <p>
+     * 产品名常写成「英文名 (中文名)」这种双语形式，正文里只会自然出现其中一半：
+     * 整串 `Flowmore (拂墨)` 当成一个锚点，写「拂墨」就判成没提产品（12-14 因此整天没发出去）。
+     * 所以先按括号和分隔符拆出别名，再补上介绍里紧跟产品名出现的括注。
      */
     static List<String> anchorsFor(String name, String text) {
         LinkedHashSet<String> anchors = new LinkedHashSet<String>();
-        String product = StrUtil.trimToEmpty(name);
-        if (product.length() >= 2 && product.length() <= 18) {
-            anchors.add(product);
+        for (String alias : nameAliases(name)) {
+            addAnchor(anchors, alias);
+        }
+        for (String alias : bracketedAliases(name, text)) {
+            addAnchor(anchors, alias);
         }
         anchors.addAll(findAnchors(text));
         List<String> result = new ArrayList<String>(anchors);
         return result.size() > 8 ? new ArrayList<String>(result.subList(0, 8)) : result;
+    }
+
+    /**
+     * 产品名的几种叫法：整串、括号里的中文别名、去掉括注后的主名。
+     * 「Flowmore (拂墨)」拆成 Flowmore 和 拂墨，「切问」还是切问。
+     */
+    static List<String> nameAliases(String name) {
+        LinkedHashSet<String> aliases = new LinkedHashSet<String>();
+        String whole = StrUtil.trimToEmpty(name);
+        if (whole.isEmpty()) {
+            return new ArrayList<String>();
+        }
+        if (whole.length() >= 2 && whole.length() <= 18) {
+            aliases.add(whole);
+        }
+        Matcher bracket = ALIAS_BRACKET.matcher(whole);
+        while (bracket.find()) {
+            addAlias(aliases, bracket.group(1));
+        }
+        String bare = ALIAS_BRACKET.matcher(whole).replaceAll(" ");
+        for (String part : ALIAS_SEPARATOR.split(bare)) {
+            addAlias(aliases, part);
+        }
+        return new ArrayList<String>(aliases);
+    }
+
+    private static void addAlias(Set<String> aliases, String value) {
+        String alias = StrUtil.trimToEmpty(value);
+        if (alias.length() >= 2 && alias.length() <= 18 && isSubstantive(alias)) {
+            aliases.add(alias);
+        }
+    }
+
+    /**
+     * 拆出来的片段要够具体才能当锚点。
+     * 「秒言 AI 语音输入法」按空格拆会得到「AI」，两个字、任何一篇提到 AI 的正文都能命中，
+     * 等于把「有没有带产品材料」这条校验废掉。所以纯英文片段至少四个字母，中文片段至少两个字。
+     */
+    private static boolean isSubstantive(String alias) {
+        int han = 0;
+        for (int index = 0; index < alias.length(); index++) {
+            if (Character.UnicodeScript.of(alias.charAt(index)) == Character.UnicodeScript.HAN) {
+                han++;
+            }
+        }
+        return han >= 2 || (han == 0 && alias.length() >= 4);
+    }
+
+    /** 介绍里写成「FlowMore（拂墨）」时，把括注也收进锚点：那是同一个产品的另一个叫法。 */
+    static List<String> bracketedAliases(String name, String text) {
+        List<String> aliases = new ArrayList<String>();
+        if (StrUtil.isBlank(text)) {
+            return aliases;
+        }
+        for (String alias : nameAliases(name)) {
+            if (alias.length() < 2 || alias.length() > 18) {
+                continue;
+            }
+            Matcher matcher = Pattern.compile("(?i)" + Pattern.quote(alias)
+                    + "\\s*[(（\\[【「]([^)）\\]】」]{2,18})[)）\\]】」]").matcher(text);
+            while (matcher.find()) {
+                aliases.add(matcher.group(1).trim());
+            }
+        }
+        return aliases;
     }
 
     static List<String> findAnchors(String text) {
@@ -927,17 +1003,41 @@ class WatchaAiCopywriter {
         return false;
     }
 
+    /**
+     * 正文里是否带上了产品材料。
+     * <p>
+     * 比较前两边都归一化：去掉空白、全角括号当半角、统一小写。
+     * 否则「Flowmore (拂墨)」这类带空格括注的名字，正文写成「FlowMore（拂墨）」就永远命中不了。
+     */
     private static boolean containsAnchor(String text, List<String> anchors) {
         if (anchors == null || text == null) {
             return false;
         }
-        String folded = text.toLowerCase();
+        String folded = foldForAnchor(text);
         for (String anchor : anchors) {
-            if (anchor != null && anchor.length() >= 2 && folded.contains(anchor.toLowerCase())) {
+            if (StrUtil.isBlank(anchor)) {
+                continue;
+            }
+            String needle = foldForAnchor(anchor);
+            if (needle.length() >= 2 && folded.contains(needle)) {
                 return true;
             }
         }
         return false;
+    }
+
+    static String foldForAnchor(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", "")
+                .replace('（', '(')
+                .replace('）', ')')
+                .replace('【', '[')
+                .replace('】', ']')
+                .replace('「', '[')
+                .replace('」', ']');
     }
 
     private static int textLength(String text) {
