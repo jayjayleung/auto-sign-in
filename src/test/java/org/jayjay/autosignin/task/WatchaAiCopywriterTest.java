@@ -333,4 +333,14 @@ public class WatchaAiCopywriterTest {
         }
         return text.substring(0, Math.min(text.length(), chars));
     }
+
+    @Test
+    public void aliasesCannotReplaceFactsOrIntroduceGenericTerms() {
+        assertFalse(WatchaAiCopywriter.hasMaterial("Flowmore (拂墨)", ""));
+        assertFalse(WatchaAiCopywriter.hasMaterial("Flowmore (拂墨)", "FlowMore（拂墨）".repeat(8)));
+        assertFalse(WatchaAiCopywriter.hasMaterial("Flowmore (拂墨)", "Flowmore（拂墨）"));
+        List<String> anchors = WatchaAiCopywriter.anchorsFor("Flowmore", "Flowmore（AI）面向学生，提供【数学推演】");
+        assertFalse(anchors.contains("AI"));
+        assertTrue(anchors.contains("数学推演"));
+    }
 }

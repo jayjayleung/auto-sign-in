@@ -8,6 +8,7 @@ import org.jayjay.autosignin.util.AiClient;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -82,7 +83,7 @@ class WatchaAiCopywriter {
     DraftResult writePost(String name, String slogan, String categories, String description, int publishedCount) {
         String text = limit(description);
         List<String> anchors = anchorsFor(name, text);
-        if (anchors.size() < 2) {
+        if (!hasMaterial(name, text)) {
             return DraftResult.failed("推荐产品介绍太短");
         }
         int angle = Math.min(Math.max(publishedCount, 0), POST_ANGLES.length - 1);
@@ -107,7 +108,7 @@ class WatchaAiCopywriter {
                             String trial, WatchaReviewPlan plan) {
         String text = limit(description);
         List<String> anchors = anchorsFor(name, text);
-        if (anchors.size() < 2) {
+        if (!hasMaterial(name, text)) {
             return DraftResult.failed("推荐产品介绍太短");
         }
         String brief = productBrief(name, slogan, categories, text, anchors);
@@ -487,6 +488,26 @@ class WatchaAiCopywriter {
         return null;
     }
 
+    /** 同一个产品的多种写法只提供一条信息，不能替代介绍中的事实。 */
+    static boolean hasMaterial(String name, String text) {
+        Set<String> names = new HashSet<>();
+        for (String alias : nameAliases(name)) {
+            names.add(foldForAnchor(alias));
+        }
+        for (String alias : bracketedAliases(name, text)) {
+            names.add(foldForAnchor(alias));
+        }
+        String description = StrUtil.nullToEmpty(text);
+        for (String alias : names) {
+            description = Pattern.compile(Pattern.quote(alias), Pattern.CASE_INSENSITIVE)
+                    .matcher(description).replaceAll(" ");
+        }
+        List<String> facts = findAnchors(description);
+        // 中文介绍可能没有固定词组。去掉产品别名和标点后再检查描述长度。
+        int length = description.replaceAll("[^\\p{L}\\p{N}]", "").length();
+        return names.isEmpty() ? facts.size() >= 2 : !facts.isEmpty() || length >= 30;
+    }
+
     /**
      * 可引用材料。产品名本身就是最容易自然出现的词，先放进去；
      * 正文里提到产品名也算带上了材料，不该因为介绍里没重复产品名而判失败。
@@ -551,14 +572,14 @@ class WatchaAiCopywriter {
                 han++;
             }
         }
-        return han >= 2 || (han == 0 && alias.length() >= 4);
+        return han >= 2 || (han == 0 && alias.chars().filter(Character::isLetter).count() >= 4);
     }
 
     /** 介绍里写成「FlowMore（拂墨）」时，把括注也收进锚点：那是同一个产品的另一个叫法。 */
     static List<String> bracketedAliases(String name, String text) {
-        List<String> aliases = new ArrayList<String>();
+        Set<String> aliases = new LinkedHashSet<>();
         if (StrUtil.isBlank(text)) {
-            return aliases;
+            return Collections.emptyList();
         }
         for (String alias : nameAliases(name)) {
             if (alias.length() < 2 || alias.length() > 18) {
@@ -567,10 +588,10 @@ class WatchaAiCopywriter {
             Matcher matcher = Pattern.compile("(?i)" + Pattern.quote(alias)
                     + "\\s*[(（\\[【「]([^)）\\]】」]{2,18})[)）\\]】」]").matcher(text);
             while (matcher.find()) {
-                aliases.add(matcher.group(1).trim());
+                addAlias(aliases, matcher.group(1));
             }
         }
-        return aliases;
+        return new ArrayList<>(aliases);
     }
 
     static List<String> findAnchors(String text) {
@@ -843,7 +864,7 @@ class WatchaAiCopywriter {
     private static void collectBracket(String text, Set<String> anchors) {
         Matcher matcher = BRACKET.matcher(text);
         while (matcher.find()) {
-            addAnchor(anchors, matcher.group(1) == null ? matcher.group(2) : matcher.group(1));
+            addAlias(anchors, matcher.group(1) == null ? matcher.group(2) : matcher.group(1));
         }
     }
 

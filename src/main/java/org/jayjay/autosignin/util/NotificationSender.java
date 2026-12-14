@@ -12,6 +12,10 @@ import org.jayjay.autosignin.config.Options;
 import org.jayjay.autosignin.entity.NotificationSection;
 
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 /**
@@ -22,6 +26,9 @@ import java.util.stream.Collectors;
  */
 public class NotificationSender {
 
+    static final String PUSH_PLUS_URL = "https://www.pushplus.plus/send";
+    private static final int IO_TIMEOUT_MS = 10_000;
+    private final long deliveryTimeoutMs;
     private final String emailUsername;
     private final String emailPassword;
     private final String emailTo;
@@ -35,6 +42,11 @@ public class NotificationSender {
 
     /** 显式注入配置，测试与多实例场景用。 */
     public NotificationSender(Options options) {
+        this(options, 30_000);
+    }
+
+    NotificationSender(Options options, long deliveryTimeoutMs) {
+        this.deliveryTimeoutMs = deliveryTimeoutMs;
         Options source = options == null ? Options.empty() : options;
         this.emailUsername = source.text(EMAIL_USERNAME_KEY, "");
         this.emailPassword = source.text(EMAIL_PASSWORD_KEY, "");
@@ -94,10 +106,23 @@ public class NotificationSender {
     }
 
     private void deliver(String channel, Runnable action) {
+        if (Thread.currentThread().isInterrupted()) {
+            return;
+        }
+        FutureTask<Void> delivery = new FutureTask<>(action, null);
+        Thread worker = new Thread(delivery, "notify-" + channel);
+        worker.setDaemon(true);
+        worker.start();
         try {
-            action.run();
-        } catch (Exception e) {
-            System.out.println("[通知] " + channel + " 通知发送失败：" + redact(String.valueOf(e.getMessage())));
+            delivery.get(deliveryTimeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            delivery.cancel(true);
+            System.out.println("[通知] " + channel + " 超时，投递状态未知");
+        } catch (InterruptedException e) {
+            delivery.cancel(true);
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            System.out.println("[通知] " + channel + " 通知发送失败：" + redact(String.valueOf(e.getCause().getMessage())));
         }
     }
 
@@ -106,13 +131,13 @@ public class NotificationSender {
      * 过短的值不替换，否则会把报错里的普通字母一起打码。
      */
     private String redact(String message) {
-        String text = StrUtil.maxLength(message, 200);
+        String text = message;
         for (String secret : new String[]{serverChanToken, pushPlusToken, emailPassword}) {
             if (StrUtil.isNotBlank(secret) && secret.trim().length() >= 6) {
                 text = text.replace(secret, "***");
             }
         }
-        return text;
+        return StrUtil.maxLength(text, 200);
     }
 
     /**
@@ -132,6 +157,7 @@ public class NotificationSender {
         //如果使用587端口，需要在邮箱设置中开启STARTTLS加密，否则会报错
         //如果使用25端口，不需要在邮箱设置中开启加密，但是会有安全风险，不建议使用
 //        account.setPort(25);
+        account.setConnectionTimeout(IO_TIMEOUT_MS).setTimeout(IO_TIMEOUT_MS).setWriteTimeout(IO_TIMEOUT_MS);
         account.setPort(465);
         account.setSslEnable(true);
 //        account.setStarttlsEnable(true);
@@ -157,10 +183,10 @@ public class NotificationSender {
         }
         JSONObject body = createPushPlusBody(sections, title);
         // try-with-resources：响应持有底层连接，读完即关，避免每发一次通知泄漏一个 socket。
-        try (HttpResponse response = HttpRequest.post("http://www.pushplus.plus/send")
+        try (HttpResponse response = HttpRequest.post(PUSH_PLUS_URL)
                 .header("Content-Type", "application/json")
-                .body(body.toString()).execute()) {
-            System.out.println("[通知] PushPlus 响应（HTTP " + response.getStatus() + "）：" + response.body());
+                .timeout(IO_TIMEOUT_MS).body(body.toString()).execute()) {
+            checkResponse(response, 200);
         }
     }
 
@@ -198,15 +224,28 @@ public class NotificationSender {
         body.set("desp", message);
         try (HttpResponse response = HttpRequest.post(url)
                 .header("Content-Type", "application/json")
-                .body(body.toString()).execute()) {
-            // 响应正文原样打印：这里的 url 含 token，但只打响应体不打 url。
-            System.out.println("[通知] Server酱响应（HTTP " + response.getStatus() + "）：" + response.body());
+                .timeout(IO_TIMEOUT_MS).body(body.toString()).execute()) {
+            checkResponse(response, 0);
         }
     }
 
-    /**
-     * 从发件邮箱地址中提取 SMTP 域名。
-     */
+    private static void checkResponse(HttpResponse response, int expectedCode) {
+        if (!response.isOk()) {
+            throw new IllegalStateException("HTTP " + response.getStatus());
+        }
+        Integer code;
+        try {
+            code = cn.hutool.json.JSONUtil.parseObj(response.body()).getInt("code");
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("无效通知响应");
+        }
+        if (code == null || code != expectedCode) {
+            throw new IllegalStateException("通知服务返回异常码 " + code);
+        }
+        System.out.println("[通知] 服务已接收");
+    }
+
+    /** 从发件邮箱地址中提取 SMTP 域名。 */
     public String extractDomain() {
         if (emailUsername == null) {
             return null;

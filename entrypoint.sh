@@ -22,6 +22,8 @@ fi
 
 # === 1. 将当前所有环境变量导出到文件，供 cron 任务加载 ===
 # cron 执行时不会继承容器的环境变量，所以需要先持久化到文件
+umask 077
+export CRON_SCHEDULE="${CRON_SCHEDULE:-11 9 * * *}"
 ENV_FILE=/app/env.sh
 echo "#!/bin/bash" > "$ENV_FILE"
 env | while IFS='=' read -r key value; do
@@ -29,8 +31,7 @@ env | while IFS='=' read -r key value; do
 done
 
 # === 2. 注册 cron 定时任务 ===
-# 默认北京时间每天 9:11 执行，可通过 CRON_SCHEDULE 环境变量自定义
-CRON_SCHEDULE="${CRON_SCHEDULE:-11 9 * * *}"
+# 默认计划随环境一起导出，供运行标记和看板读取。
 
 # 「没跑」检查：每天看一次运行记录，太久没有完成的运行就单独推送提醒；设为 off 关闭。
 # 放在签到之后足够久的时间点，运行偶尔变慢或卡住也能被这一次检查覆盖到。

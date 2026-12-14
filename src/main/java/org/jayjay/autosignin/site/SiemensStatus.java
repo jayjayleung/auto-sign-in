@@ -2,6 +2,7 @@ package org.jayjay.autosignin.site;
 
 import org.jayjay.autosignin.util.Clock;
 import org.jayjay.autosignin.state.StateStore;
+import org.jayjay.autosignin.state.StatusWriter;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
@@ -30,7 +31,7 @@ import java.util.Map;
  * 阈值判断放在这里而不是页面里，是因为「连败 2 次该警告」属于业务规则，
  * 改规则时只该改一处、且不需要碰前端。
  */
-final class SiemensStatus {
+public final class SiemensStatus {
 
     /** 故事连败到几次算需要人关注。与站点侧提醒文案的阈值不是同一个东西，这里只用来上色。 */
     private static final int STORY_STREAK_WARN = 2;
@@ -41,7 +42,64 @@ final class SiemensStatus {
     private SiemensStatus() {
     }
 
+    private static final String LOCK_CARD = "站点锁定";
+    private static final String LOCK_PROBLEM = "账号被站点锁定";
+
+    static void publish(Path dir, Path shared, SiteResult result) {
+        Path target = StatusWriter.file(dir, "siemens");
+        StateStore.withFileLock(target, () -> {
+            SiteStatus base = signStatus(dir, shared, result);
+            writeSnapshot(dir, base, base.level());
+            return null;
+        });
+    }
+
+    /** 探测只更新锁定信息，保留签到时刻、上次失败状态和其余卡片。 */
+    public static void refreshLock(Path dir) {
+        Path target = StatusWriter.file(dir, "siemens");
+        StateStore.withFileLock(target, () -> {
+            if (!Files.isRegularFile(target)) {
+                return null;
+            }
+            JSONObject raw = JSONUtil.parseObj(StateStore.readText(target));
+            SiteStatus.Parsed parsed = SiteStatus.fromJson(raw);
+            if (parsed.ok()) {
+                SiteStatus base = parsed.status();
+                // 旧版快照未拆分锁定等级，保留其原等级，等下次签到时更新。
+                SiteStatus.Level level = SiteStatus.Level.parse(raw.getStr("signLevel", base.level().name()));
+                writeSnapshot(dir, base, level);
+            }
+            return null;
+        });
+    }
+
+    private static void writeSnapshot(Path dir, SiteStatus base, SiteStatus.Level signLevel) {
+        JSONObject snapshot = withLock(dir, base, signLevel).toJson();
+        snapshot.set("signLevel", signLevel.name());
+        StateStore.of(dir).writeAtomic(StatusWriter.file(dir, "siemens"), snapshot.toString());
+    }
+
     static SiteStatus build(Path stateDir, Path sharedDir, SiteResult result) {
+        SiteStatus base = signStatus(stateDir, sharedDir, result);
+        return withLock(stateDir, base, base.level());
+    }
+
+    private static SiteStatus withLock(Path dir, SiteStatus base, SiteStatus.Level signLevel) {
+        SiteStatus.Builder builder = SiteStatus.builder("siemens").title(base.title())
+                .updatedAt(base.updatedAt()).headline(base.headline()).applied(base.applied());
+        base.cards().stream().filter(card -> !LOCK_CARD.equals(card.title())).forEach(builder::card);
+        base.problems().stream().filter(problem -> !LOCK_PROBLEM.equals(problem)).forEach(builder::problem);
+        builder.card(lockCard(dir));
+        SiteStatus.Level lock = base.applied() ? lockLevel(dir) : SiteStatus.Level.MUTE;
+        if (lock == SiteStatus.Level.BAD) {
+            builder.problem(LOCK_PROBLEM);
+            return builder.level(lock).build();
+        }
+        return builder.level(lock == SiteStatus.Level.WARN && signLevel == SiteStatus.Level.OK
+                ? lock : signLevel).build();
+    }
+
+    private static SiteStatus signStatus(Path stateDir, Path sharedDir, SiteResult result) {
         SiteStatus.Builder builder = SiteStatus.builder("siemens")
                 .title("西门子签到")
                 .updatedAt(StatusFiles.now());
@@ -102,21 +160,6 @@ final class SiemensStatus {
         cards.add(SiteStatus.Card.of("签到", signFields));
 
         // ===== 站点锁定 =====
-        SiteStatus.Card lockCard = lockCard(stateDir);
-        if (lockCard != null) {
-            cards.add(lockCard);
-            // 关闭期间锁定不影响任何动作，只展示不升级级别。
-            if (!disabled) {
-                SiteStatus.Level lockLevel = lockLevel(stateDir);
-                if (lockLevel == SiteStatus.Level.BAD) {
-                    bad = true;
-                } else if (lockLevel == SiteStatus.Level.WARN) {
-                    warn = true;
-                }
-            }
-        }
-
-        // ===== 内容库 =====
         SiteStatus.Card bankCard = contentBankCard(stateDir);
         if (bankCard != null) {
             cards.add(bankCard);
@@ -139,9 +182,6 @@ final class SiemensStatus {
         }
         // 站点锁定时即便签到能过，提问/发帖/兑换也全被拦，是真正需要处理的问题。
         // 但按配置关闭时锁定不影响任何事，只作提示，不进问题列表。
-        if (lockLevel(stateDir) == SiteStatus.Level.BAD && !disabled) {
-            builder.problem("账号被站点锁定");
-        }
         if (storyStreak != null && storyStreak >= STORY_STREAK_WARN && !disabled) {
             builder.problem("故事帖连败 " + storyStreak);
         }
@@ -184,7 +224,7 @@ final class SiemensStatus {
     private static SiteStatus.Card lockCard(Path stateDir) {
         Path file = StatusFiles.latest(stateDir, LOCK_PREFIX);
         if (file == null) {
-            return SiteStatus.Card.of("站点锁定", Collections.singletonList(
+            return SiteStatus.Card.of(LOCK_CARD, Collections.singletonList(
                     SiteStatus.Field.of("当前状态", "还没有探测记录", SiteStatus.Level.MUTE)));
         }
         Map<String, Object> data = StatusFiles.jsonObject(file);
@@ -206,7 +246,7 @@ final class SiemensStatus {
         }
 
         SiteStatus.Table table = lockHistory(data);
-        return SiteStatus.Card.of("站点锁定", fields, table);
+        return SiteStatus.Card.of(LOCK_CARD, fields, table);
     }
 
     /**

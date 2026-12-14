@@ -198,19 +198,14 @@ public class WatchaCheckInTask extends CheckInTask {
     WatchaCheckInTask(Map<String, String> environment, String baseUrl, WatchaPause pause) {
         this.environment = environment;
         this.pause = pause == null ? WatchaPause.NONE : pause;
-        // 状态目录默认跟 StateStore 走（容器里 /app/state，本地退临时目录）。
-        // 以前写的是 new File("state")，依赖进程工作目录：容器里碰巧对，
-        // 本地从别的目录启动就会把会话写到意想不到的地方，和别的站点也不一致。
-        String dir = environment == null ? null : environment.get(STATE_DIR_KEY);
-        this.stateDir = StrUtil.isBlank(dir)
-                ? StateStore.defaults().root().toFile()
-                : new File(dir.trim());
+        WatchaState state = new WatchaState(StateStore.defaults().root(), environment);
+        this.stateDir = state.directory().toFile();
         this.sessionFile = new File(stateDir, "watcha-session.json");
-        this.ledger = WatchaReviewLedger.load(new File(stateDir, LEDGER_FILE));
+        this.ledger = WatchaReviewLedger.load(state.safety(LEDGER_FILE).toFile(), new File(stateDir, LEDGER_FILE));
         this.restrictionFile = new File(stateDir, WatchaRestriction.FILE_NAME);
-        this.restriction = WatchaRestriction.read(restrictionFile);
+        this.restriction = WatchaRestriction.read(state.safety(WatchaRestriction.FILE_NAME).toFile());
         this.warningFile = new File(stateDir, WatchaWarning.FILE_NAME);
-        this.warning = WatchaWarning.read(warningFile);
+        this.warning = WatchaWarning.read(state.safety(WatchaWarning.FILE_NAME).toFile());
         this.copywriter = new WatchaAiCopywriter(environment);
         String normalizedBaseUrl = trimTrailingSlash(baseUrl);
         this.baseUrl = normalizedBaseUrl;
@@ -273,7 +268,7 @@ public class WatchaCheckInTask extends CheckInTask {
             }
         }
         String token = login(username, password);
-        activeToken = token;
+        adoptToken(token, httpRefreshToken);
         return token;
     }
 
@@ -337,6 +332,8 @@ public class WatchaCheckInTask extends CheckInTask {
                     .addLine("签到结果：签到失败")
                     .addLine("原因：", error));
             markFailed();
+            // 无法确认签到或登录状态，避免接取任务和提交内容。
+            return this;
         }
         completeQuests(token);
         reportGuazi(token, checkIn, checkInSlot, guaziBefore);
@@ -348,7 +345,12 @@ public class WatchaCheckInTask extends CheckInTask {
 
     private CheckInReport performCheckIn(String token, String displayName) {
         JSONObject today = requestData(authorized(HttpRequest.get(todayUrl), token).execute(), "查询今日签到");
-        boolean checkedIn = boolValue(today, "checked_in");
+        String signState = StrUtil.trimToEmpty(today.getStr("checked_in"));
+        if (!"true".equalsIgnoreCase(signState) && !"false".equalsIgnoreCase(signState)
+                && !"0".equals(signState) && !"1".equals(signState)) {
+            throw new IllegalStateException("查询今日签到失败：缺少有效签到状态");
+        }
+        boolean checkedIn = "1".equals(signState) || Boolean.parseBoolean(signState);
         int streak = numberValue(today, "streak_days");
         if (checkedIn) {
             System.out.println("[观猹] 今日已签到");
@@ -438,21 +440,36 @@ public class WatchaCheckInTask extends CheckInTask {
 
     private void completeQuests(String token) {
         QuestRun run = new QuestRun();
-        reconcileLedger(token, run);
+        boolean reconciled;
+        try {
+            reconciled = reconcileLedger(token, run);
+        } catch (IllegalStateException e) {
+            markPartial();
+            addMessage(run.block.addLine("台账异常，暂停发布：", safeMessage(e.getMessage())));
+            return;
+        }
         String postKey = StrUtil.isBlank(environment.get(POST_KEY)) ? LEGACY_PUBLISH_KEY : POST_KEY;
         boolean publishPost = optionEnabled(postKey, run.block);
         boolean publishReview = optionEnabled(PUBLISH_REVIEW_KEY, run.block);
+        if (ledger.unreadable() || ledger.pendingProduct() > 0) {
+            markPartial();
+            run.block.addLine(ledger.unreadable() ? "猹评台账读取失败，暂停发布" : "上次提交结果待核对，暂停发布");
+            publishPost = false;
+            publishReview = false;
+        }
         // 提醒默认开启：只读任务进度、不调 AI、不产生站内内容，是本人手写猹评的唯一入口。
         // 旧键显式配置过就以旧键为准，否则看新键（未配置时取默认值 true）。自动发布打开后不再需要提醒。
         boolean remindReview = !publishReview && (legacyConfigured(LEGACY_REVIEW_KEY)
                 ? optionEnabled(LEGACY_REVIEW_KEY, run.block)
                 : optionEnabled(AUTO_REVIEW_KEY, run.block, true));
         if (publishPost && !copywriter.isReady()) {
+            markPartial();
             String reason = copywriter.isPartial() ? "文案接口配置不完整" : "文案接口未配置";
             run.block.addLine("本周帖子：已跳过").addLine("原因：", reason);
             publishPost = false;
         }
         if (publishReview && !copywriter.isReady()) {
+            markPartial();
             String reason = copywriter.isPartial() ? "文案接口配置不完整" : "文案接口未配置";
             run.block.addLine("今日猹评：已跳过").addLine("原因：", reason);
             publishReview = false;
@@ -465,7 +482,7 @@ public class WatchaCheckInTask extends CheckInTask {
         try {
             // 先读警告再拉任务：警告是站点提前给的，读到就不该再往下走任何写操作。
             // 排在 fetchQuests 之前，是为了让任务接口偶发失败时也能发现警告。
-            checkSiteWarning(token, run);
+            boolean warningChecked = checkSiteWarning(token, run);
             JSONObject items = fetchQuests(token);
             // 判定顺序：站点处罚 → 站点警告 → 台账熔断 → 节奏模型。
             // 处罚和警告都是站点已经明确判了，只是前者已经封了、后者还在给整改窗口。
@@ -480,23 +497,40 @@ public class WatchaCheckInTask extends CheckInTask {
             } else if (warned) {
                 markRestricted();
                 addWarningMessage(run.block);
-            } else if ((publishPost || publishReview) && receiveIfNeeded(items, token)) {
+            }
+            boolean stopped = muted || warned;
+            if (!stopped && publishReview && ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
+                reportLedgerPause(run);
+                publishReview = false;
+            }
+            if (!stopped && (publishPost || publishReview) && (!warningChecked || !reconciled)) {
+                markPartial();
+                run.block.addLine("暂停发布：", !warningChecked ? "无法核实站内警告" : "未能核实已发猹评");
+                publishPost = false;
+                publishReview = false;
+            } else if (!stopped && (publishPost || publishReview) && receiveIfNeeded(items, token)) {
                 // 接任务必须排在任何「今天写不写」的判断之前：任务还没接取时站点不给 product_ids，
                 // 拿空推荐位去判「评没评过」会把「今天还没发推荐」误判成「推荐产品都已评过」。
                 items = fetchQuests(token);
             }
-            boolean stopped = muted || warned;
+
+            if ((publishPost || publishReview) && !stopped && remainingMillis() < 120_000L) {
+                run.block.addLine("剩余时间不足，跳过本轮可选发布");
+                markPartial();
+                publishPost = false;
+                publishReview = false;
+            }
             if (publishReview && !stopped) {
                 publishReview(items, token, run);
             }
-            if (publishReview && !stopped && optionEnabled(REPLY_KEY, run.block, true)) {
+            if (publishReview && !stopped && remainingMillis() >= 120_000L && optionEnabled(REPLY_KEY, run.block, true)) {
                 replyToOthers(token, run);
             }
             if (remindReview && !stopped) {
                 // 停写期提醒「体验后去写猹评」没有意义，写了也提交不了。
                 remindReview(items, token, run);
             }
-            if (publishPost && !stopped) {
+            if (publishPost && !stopped && remainingMillis() >= 120_000L) {
                 publishPosts(items, token, run);
             }
             // 猹评也会让每日任务变成可领取，所以只要今天写过东西就去收一次奖励，
@@ -511,7 +545,13 @@ public class WatchaCheckInTask extends CheckInTask {
             String error = safeMessage(e.getMessage());
             if (WatchaRestriction.isMuteMessage(error)) {
                 // 站点明确说停手：记进处罚记录（到期自然失效），不当成签到失败。
-                recordRestriction(error);
+                try {
+                    recordRestriction(error);
+                } catch (IllegalStateException saveError) {
+                    markPartial();
+                    run.block.addLine("禁言记录保存失败，请先暂停自动发布并检查状态目录");
+                    System.err.println("[观猹] 禁言记录保存失败");
+                }
                 markRestricted();
                 addMuteMessage(run.block);
                 System.err.println("[观猹] 站点禁言：" + error);
@@ -547,7 +587,7 @@ public class WatchaCheckInTask extends CheckInTask {
         if (restriction.unreadable()) {
             block.addLine("今日猹评：已停写（解封时间未知）");
             block.addLine("原因：", "站点处罚记录读取失败，按仍在禁言处理");
-            block.addLine("建议：", "人工看一眼账号；确认后删除 state/auto-sign-in/watcha-restriction.json");
+            block.addLine("建议：", "核实该账号的禁言状态，恢复对应的 watcha-restriction.json");
             addStopScope(block);
             return;
         }
@@ -596,37 +636,40 @@ public class WatchaCheckInTask extends CheckInTask {
     /**
      * 读一次站内通知，把「疑似 AI 生成、已被折叠、再犯封 7 天」记进警告记录。
      * <p>
-     * 这一步是纯只读的，失败不能影响签到：通知接口挂了就当天不知道有没有警告，
-     * 而不是把整个任务判成失败。所以异常只打日志。
+     * 无法核实警告时保留签到结果，暂停本轮自动发布。
      * <p>
      * 站点在通知里提前给过警告（2026-12-03 21:13），而程序此前从不读通知，
      * 第二天照常提交、第三天被禁言。读一次的成本是一个 GET。
      */
-    private void checkSiteWarning(String token, QuestRun run) {
+    private boolean checkSiteWarning(String token, QuestRun run) {
         JSONArray items;
         try {
             JSONObject data = requestData(authorized(HttpRequest.get(
                     baseUrl + "/api/v2/notifications?limit=50"), token, "/notifications")
                     .execute(), "读取站内通知");
-            items = data.getJSONArray("items");
+            if (!(data.get("items") instanceof JSONArray notifications)) {
+                return false;
+            }
+            items = notifications;
         } catch (Exception e) {
             System.out.println("[观猹] 读取站内通知失败（不影响签到）：" + safeMessage(e.getMessage()));
-            return;
+            return false;
         }
         JSONObject latest = WatchaWarning.latestWarning(items);
         if (latest == null) {
-            return;
+            return true;
         }
         JSONObject data = latest.getJSONObject("data");
         String content = data == null ? "" : StrUtil.nullToEmpty(data.getStr("content"));
         String noticeId = String.valueOf(latest.get("id"));
         if (!warning.record(noticeId, latest.getStr("create_at"), content)) {
-            return;
+            return true;
         }
         warning.save(warningFile);
         System.out.println("[观猹] 收到站内警告，停写至 " + warning.untilText() + "："
                 + StrUtil.maxLength(content, 80));
         run.block.addLine("站点警告：", "内容被判疑似 AI 生成并折叠，停写至 " + warning.untilText());
+        return true;
     }
 
     /**
@@ -639,7 +682,7 @@ public class WatchaCheckInTask extends CheckInTask {
         if (warning.unreadable()) {
             block.addLine("今日猹评：已停写（停写截止时间未知）");
             block.addLine("原因：", "站点警告记录读取失败，按仍在整改期处理");
-            block.addLine("建议：", "人工看一眼账号；确认后删除 state/auto-sign-in/watcha-warning.json");
+            block.addLine("建议：", "核实该账号的警告状态，恢复对应的 watcha-warning.json");
             addStopScope(block);
             return;
         }
@@ -876,7 +919,7 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("今日猹评：任务暂不可用（非故障）");
             return;
         }
-        if (reviewFinished(daily)) {
+        if (reviewFinished(daily) || ledger.publishedOn(LocalDate.now(Clock.SHANGHAI))) {
             run.block.addLine("今日猹评：今日已完成");
             JSONObject weekly = items.getJSONObject("weekly.review");
             if (weekly != null) {
@@ -908,6 +951,16 @@ public class WatchaCheckInTask extends CheckInTask {
         }
     }
 
+    private void reportLedgerPause(QuestRun run) {
+        String until = ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI));
+        run.block.addLine("今日猹评：已自动停写（台账安全阀，非故障）");
+        run.block.addLine("原因：", "回查发现 " + ledger.strikes() + " 条已发猹评消失或被折叠");
+        if (until != null) {
+            run.block.addLine("停写至：", until, "（从第一次达到阈值起算满 7 天，到期自动恢复）");
+        }
+        run.block.addLine("建议：", "请核实该账号的发布记录，停写期满后自动恢复");
+    }
+
     /**
      * 自动猹评。三步：挑一个还没评过的推荐产品 → 真打开一次官网留下事实 → 按当天抽到的形状成稿并提交。
      * 形状（几段、多长、要不要小标题和引用、配不配图、投什么态度、延迟几分钟）来自 {@link WatchaReviewPlan}，
@@ -919,24 +972,8 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("今日猹评：任务暂不可用（非故障）");
             return;
         }
-        if (reviewFinished(daily)) {
+        if (reviewFinished(daily) || ledger.publishedOn(LocalDate.now(Clock.SHANGHAI))) {
             run.block.addLine("今日猹评：今日已完成");
-            return;
-        }
-        if (ledger.unreadable()) {
-            run.block.addLine("今日猹评：已停写（台账安全阀，非故障）");
-            run.block.addLine("原因：", "猹评台账读取失败，无法核对已发的猹评还在不在");
-            run.block.addLine("建议：", "人工看一眼账号，确认后删除 state/watcha-review-ledger.json 再恢复");
-            return;
-        }
-        if (ledger.paused(LocalDate.now(Clock.SHANGHAI))) {
-            String until = ledger.pausedUntilText(LocalDate.now(Clock.SHANGHAI));
-            run.block.addLine("今日猹评：已自动停写（台账安全阀，非故障）");
-            run.block.addLine("原因：", "回查发现 " + ledger.strikes() + " 条已发猹评消失或被折叠");
-            if (until != null) {
-                run.block.addLine("停写至：", until, "（从第一次达到阈值起算满 7 天，到期自动恢复）");
-            }
-            run.block.addLine("建议：", "人工看一眼账号；确认没问题可删除 state/watcha-review-ledger.json 立即恢复");
             return;
         }
         Set<Integer> recommended = recommendedIds(daily);
@@ -971,9 +1008,9 @@ public class WatchaCheckInTask extends CheckInTask {
         WatchaReviewPlan.Persona persona = WatchaReviewPlan.Persona.of(environment.get(PERSONA_KEY));
         WatchaReviewPlan plan = forced
                 ? WatchaReviewPlan.planForced(today, target.id,
-                        intOption(REVIEW_DELAY_KEY, 25), persona)
+                        cappedDelay(intOption(REVIEW_DELAY_KEY, 25), 2), persona)
                 : WatchaReviewPlan.plan(today, target.id, quietWeekRate(),
-                        intOption(REVIEW_DELAY_KEY, 25), persona, accountWeekSeed());
+                        cappedDelay(intOption(REVIEW_DELAY_KEY, 25), 2), persona, accountWeekSeed());
         if (plan.skip) {
             // 走到这里说明强制开关和节奏判定有分歧，兜住而不是静默发出去。
             run.block.addLine("今日猹评：今天不写（非故障）");
@@ -985,61 +1022,79 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("说明：", "目标不是当日推荐位产品，今天的任务奖励不领");
         }
         System.out.println("[观猹] 猹评计划：" + plan + "，产品 " + sanitize(target.name));
-        TrialCapture trial = captureTrial(target);
+        boolean dryRun = optionEnabled(REVIEW_DRY_RUN_KEY, run.block);
+        TrialCapture trial = captureTrial(target, plan.image && !dryRun);
         File shot = trial.screenshot;
-        if (!trial.record.ok) {
-            System.out.println("[观猹] 官网页面没取到：" + trial.record.failure);
-        }
-        pause.betweenActions();
-        WatchaAiCopywriter.DraftResult draft = copywriter.writeReview(
-                target.name, target.slogan, target.categories, target.description, trial.record.promptText(), plan);
-        if (!draft.ok()) {
-            run.block.addLine("今日猹评：已跳过");
-            run.block.addLine("原因：", safeMessage(draft.failure));
-            return;
-        }
-        String images = plan.image ? resolveImages(token, target, shot, trial) : "";
-        JSONObject body = JSONUtil.createObj()
-                .set("content", WatchaDocuments.review(draft.title, draft.paragraphs, plan, target.name))
-                .set("vote_value", draft.voteValue)
-                .set("images", images)
-                .set("append", false);
-        if (optionEnabled(REVIEW_DRY_RUN_KEY, run.block)) {
-            System.out.println("[观猹] 试运行，不提交：" + body);
-            run.block.addLine("今日猹评：试运行，未提交");
+        try {
+            if (!trial.record.ok) {
+                System.out.println("[观猹] 官网页面没取到：" + trial.record.failure);
+            }
+            pause.betweenActions();
+            WatchaAiCopywriter.DraftResult draft = copywriter.writeReview(
+                    target.name, target.slogan, target.categories, target.description, trial.record.promptText(), plan);
+            if (!draft.ok()) {
+                markPartial();
+                run.block.addLine("今日猹评：已跳过");
+                run.block.addLine("原因：", safeMessage(draft.failure));
+                return;
+            }
+            String images = plan.image && !dryRun ? resolveImages(token, target, shot, trial) : "";
+            JSONObject body = JSONUtil.createObj()
+                    .set("content", WatchaDocuments.review(draft.title, draft.paragraphs, plan, target.name))
+                    .set("vote_value", draft.voteValue)
+                    .set("images", images)
+                    .set("append", false);
+            if (dryRun) {
+                System.out.println("[观猹] 试运行，不提交：" + body);
+                run.block.addLine("今日猹评：试运行，未提交");
+                run.block.addLine("目标：", sanitize(target.name));
+                run.block.addLine("形状：", plan.toString());
+                return;
+            }
+            submitReview(token, target, body, plan, run);
+            run.trialSummary = trial.record.ok ? trial.record.summary : "";
+            run.block.addLine("今日猹评：已发布");
             run.block.addLine("目标：", sanitize(target.name));
             run.block.addLine("形状：", plan.toString());
-            return;
+            System.out.println("[观猹] 已发布猹评：" + sanitize(target.name) + "（" + plan + "）");
+        } finally {
+            if (shot != null && shot.exists() && !shot.delete()) {
+                System.out.println("[观猹] 临时截图清理失败");
+            }
         }
-        submitReview(token, target, body, plan, run);
-        run.trialSummary = trial.record.ok ? trial.record.summary : "";
-        run.block.addLine("今日猹评：已发布");
-        run.block.addLine("目标：", sanitize(target.name));
-        run.block.addLine("形状：", plan.toString());
-        System.out.println("[观猹] 已发布猹评：" + sanitize(target.name) + "（" + plan + "）");
     }
 
-    /**
-     * 等够随机延迟后提交猹评，并把结果记进台账。
-     * <p>
-     * 台账记的是「服务端返回的真实 review id」，不是本地猜的：下次运行要靠它核对
-     * 这条猹评还在不在。刚提交时列表可能有延迟，查不到 id 就先不记，
-     * 下一轮 reconcileLedger 会补上。
-     */
+    /** 提交前先记待核对项。中断、网络超时或未取得 ID 时，下一轮必须先核对。 */
     private void submitReview(String token, LoadedProduct target, JSONObject body,
                               WatchaReviewPlan plan, QuestRun run) {
         awaitReviewDelay(plan.delayMinutes);
-        postData("/api/v2/products/" + target.id + "/reviews", body, token,
-                "/products/" + target.id, "发布猹评");
+        File file = new File(stateDir, LEDGER_FILE);
+        if (remainingMillis() < 60_000L) {
+            throw new IllegalStateException("剩余时间不足，未提交猹评");
+        }
+        ledger.beginSubmission(target.id, file);
+        JSONObject data;
+        try {
+            data = postData("/api/v2/products/" + target.id + "/reviews", body, token,
+                    "/products/" + target.id, "发布猹评");
+        } catch (IllegalStateException e) {
+            // 确定未被接受才可取消待核对项，网络错误不代表服务端没写入。
+            if (WatchaRestriction.isMuteMessage(e.getMessage()) || isTokenInvalid(e.getMessage()) || isCaptcha(e)) {
+                ledger.clearPending(file);
+            }
+            throw e;
+        }
         run.published = true;
         run.reviewedProductId = target.id;
-        long createdId = myReviewId(token, target.id);
-        if (createdId > 0) {
-            ledger.record(createdId, target.id, java.time.Instant.now().toString());
-            ledger.save(new File(stateDir, LEDGER_FILE));
-            return;
+        long createdId = data == null ? 0 : longValue(data, "id");
+        if (createdId <= 0) {
+            createdId = myReviewId(token, target.id);
         }
-        System.out.println("[观猹] 猹评提交成功，但列表里还没查到（服务端可能有延迟）");
+        if (createdId > 0) {
+            ledger.finishSubmission(createdId, file);
+        } else {
+            throw new IllegalStateException("猹评已提交，等待下次核对 ID");
+        }
     }
 
     /**
@@ -1069,14 +1124,13 @@ public class WatchaCheckInTask extends CheckInTask {
      * 截图留空。浏览器采集失败时自动退回 HTTP 抓取——宁可没有截图，
      * 也不能因为采集出问题就整天不写。
      */
-    private TrialCapture captureTrial(LoadedProduct target) {
+    private TrialCapture captureTrial(LoadedProduct target, boolean needImage) {
         if (browserTransport == null) {
             return new TrialCapture(WatchaTrialProbe.probe(target.websiteUrl), null);
         }
-        File shot = new File(trialDir(),
-                "shot-" + target.id + "-" + System.currentTimeMillis() + ".png");
-        WatchaBrowserTransport.TrialCapture capture = browserTransport.captureTrial(
-                target.websiteUrl, optionEnabled(SHOT_KEY, new MessageBlock()) ? shot : null);
+        File shot = needImage && optionEnabled(SHOT_KEY, new MessageBlock())
+                ? new File(trialDir(), "shot-" + target.id + "-" + System.currentTimeMillis() + ".png") : null;
+        WatchaBrowserTransport.TrialCapture capture = browserTransport.captureTrial(target.websiteUrl, shot);
         if (capture == null) {
             System.out.println("[观猹] 浏览器采集失败，退回 HTTP 抓取");
             return new TrialCapture(WatchaTrialProbe.probe(target.websiteUrl), null);
@@ -1164,6 +1218,7 @@ public class WatchaCheckInTask extends CheckInTask {
         WatchaAiCopywriter.DraftResult draft = copywriter.writeReply(
                 target.text, target.productName, run.trialSummary);
         if (!draft.ok()) {
+            markPartial();
             run.block.addLine("回评：已跳过");
             run.block.addLine("原因：", safeMessage(draft.failure));
             return;
@@ -1192,10 +1247,10 @@ public class WatchaCheckInTask extends CheckInTask {
      * 两条通道都要先过 {@link #freshenIfNeeded}：调用方传进来的 token 可能是二十多分钟前
      * （签到前）拿到的，等完随机延迟再提交就已经过期了。
      */
-    private void postData(String path, JSONObject body, String token, String refererPath, String action) {
+    private JSONObject postData(String path, JSONObject body, String token, String refererPath, String action) {
         String effective = freshenIfNeeded(token);
         try {
-            postOnce(path, body, effective, refererPath, action);
+            return postOnce(path, body, effective, refererPath, action);
         } catch (IllegalStateException e) {
             // 兜底：时钟偏差或请求恰好卡在过期那一刻时，本地判断会放过去，服务端仍会 401。
             // 这时强制换一次令牌再重试一次——写操作有幂等风险，所以只在明确是「令牌无效」时重试。
@@ -1207,26 +1262,28 @@ public class WatchaCheckInTask extends CheckInTask {
                 throw e;
             }
             System.out.println("[观猹] " + action + "被拒为令牌无效，换新令牌后重试一次");
-            postOnce(path, body, refreshed, refererPath, action);
+            return postOnce(path, body, refreshed, refererPath, action);
         }
     }
 
-    private void postOnce(String path, JSONObject body, String token, String refererPath, String action) {
+    private JSONObject postOnce(String path, JSONObject body, String token, String refererPath, String action) {
+        requireRunning();
         if (browserTransport != null) {
             try {
                 browserTransport.visit(refererPath);
+                requireRunning();
                 WatchaBrowserTransport.Result result = browserTransport.post(path, body, token);
                 if (!result.ok()) {
                     throw new IllegalStateException(action + "失败：" + result.describe());
                 }
-                return;
+                return result.apiData();
             } catch (IllegalStateException e) {
                 throw e;
             } catch (Exception e) {
                 throw new IllegalStateException(action + "失败：" + safeMessage(e.getMessage()));
             }
         }
-        requestData(authorized(HttpRequest.post(baseUrl + path), token, refererPath)
+        return requestData(authorized(HttpRequest.post(baseUrl + path), token, refererPath)
                 .body(body.toString())
                 .execute(), action);
     }
@@ -1247,11 +1304,7 @@ public class WatchaCheckInTask extends CheckInTask {
         if (StrUtil.isBlank(fresh)) {
             return "";
         }
-        activeToken = fresh;
-        WatchaSession.of(fresh, refresh).save(sessionFile);
-        if (browserTransport != null) {
-            browserTransport.injectTokens(fresh, refresh);
-        }
+        adoptToken(fresh, refresh);
         return fresh;
     }
 
@@ -1359,7 +1412,8 @@ public class WatchaCheckInTask extends CheckInTask {
 
     private void awaitStartJitter() {
         int fallback = publishesSomething() ? 20 : 0;
-        pause.startJitter(intOption(JITTER_KEY, fallback));
+        // 开始前最多使用剩余时间的四分之一，给签到和后续操作留时间。
+        pause.startJitter(cappedDelay(intOption(JITTER_KEY, fallback), 4));
     }
 
     private boolean publishesSomething() {
@@ -1383,24 +1437,20 @@ public class WatchaCheckInTask extends CheckInTask {
         if (captured == null || !optionEnabled(SHOT_KEY, new MessageBlock())) {
             return "";
         }
-        try {
-            // 优先直传站内存储；配了外部图床且直传失败时才走图床 + 镜像那条老路
-            String hosted = WatchaImageUploader.upload(captured, baseUrl, token);
-            if (StrUtil.isNotBlank(hosted)) {
-                System.out.println("[观猹] 试用截图已上传到站内：" + hosted);
-                return hosted;
-            }
-            String publicUrl = WatchaImageHost.upload(captured, environment.get(SHOT_HOST_KEY));
-            if (StrUtil.isBlank(publicUrl)) {
-                return "";
-            }
-            System.out.println("[观猹] 试用截图已上传到外部图床：" + publicUrl);
-            return mirrorImage(token, publicUrl, product.id);
-        } finally {
-            if (!captured.delete()) {
-                System.out.println("[观猹] 临时截图没删掉：" + captured.getAbsolutePath());
-            }
+        // 优先直传站内存储；配了外部图床且直传失败时才走图床 + 镜像那条老路
+        requireRunning();
+        String hosted = WatchaImageUploader.upload(captured, baseUrl, token);
+        if (StrUtil.isNotBlank(hosted)) {
+            System.out.println("[观猹] 试用截图已上传到站内：" + hosted);
+            return hosted;
         }
+        requireRunning();
+        String publicUrl = WatchaImageHost.upload(captured, environment.get(SHOT_HOST_KEY));
+        if (StrUtil.isBlank(publicUrl)) {
+            return "";
+        }
+        System.out.println("[观猹] 试用截图已上传到外部图床：" + publicUrl);
+        return mirrorImage(token, publicUrl, product.id);
     }
 
     /**
@@ -1408,6 +1458,7 @@ public class WatchaCheckInTask extends CheckInTask {
      * 拿回来的地址在 tos.watcha.cn 上，和真实用户上传的图同源。失败就不配图。
      */
     private String mirrorImage(String token, String imageUrl, int productId) {
+        requireRunning();
         try {
             JSONObject data = requestData(authorized(HttpRequest.get(baseUrl + "/api/v2/infra/external-resources/image")
                     .form("url", imageUrl), token, "/products/" + productId)
@@ -1422,11 +1473,19 @@ public class WatchaCheckInTask extends CheckInTask {
 
     /** 提交前随机等一会儿，抹掉「每天同一分钟发帖」这条最显眼的机器痕迹。 */
     private void awaitReviewDelay(int minutes) {
-        if (minutes <= 0) {
-            return;
+        int delay = cappedDelay(minutes, 2);
+        if (delay > 0) {
+            System.out.println("[观猹] 提交前等待 " + delay + " 分钟");
+            CheckInTask.sleep(delay * 60_000L);
         }
-        System.out.println("[观猹] 猹评提交前等待 " + minutes + " 分钟");
-        CheckInTask.sleep(minutes * 60000L);
+        requireRunning();
+    }
+
+    int cappedDelay(int requestedMinutes, int divisor) {
+        long left = remainingMillis();
+        // 除了按比例限制可选等待，另为写请求和结果核对保留两分钟。
+        long available = Math.min(left / divisor, Math.max(0, left - 120_000L));
+        return (int) Math.max(0, Math.min(requestedMinutes, available / 60_000L));
     }
 
     /**
@@ -1435,7 +1494,7 @@ public class WatchaCheckInTask extends CheckInTask {
      */
     // ==================== 台账核对 ====================
 
-    private void reconcileLedger(String token, QuestRun run) {
+    private boolean reconcileLedger(String token, QuestRun run) {
         // 到期恢复必须排在所有 return 之前：没有台账条目、对账接口失败时也要能解除停写，
         // 否则「停写 7 天」会变成「等下一次对账成功」，和永久停写没区别。
         boolean resumed = ledger.expireIfDue(LocalDate.now(Clock.SHANGHAI));
@@ -1443,39 +1502,43 @@ public class WatchaCheckInTask extends CheckInTask {
             ledger.save(new File(stateDir, LEDGER_FILE));
             run.block.addLine("猹评台账：", "停写已满 7 天，从今天起恢复发布");
         }
+        if (ledger.pendingProduct() > 0 && !ledger.unreadable()) {
+            long id = myReviewId(token, ledger.pendingProduct());
+            if (id > 0) {
+                ledger.finishSubmission(id, new File(stateDir, LEDGER_FILE));
+                run.block.addLine("猹评台账：已补录上次提交");
+            }
+        }
         if (ledger.publishedCount() == 0) {
-            return;
+            return true;
         }
         Set<Long> alive = new HashSet<Long>();
         Set<Long> folded = new HashSet<Long>();
         try {
             String userId = loadUserId(token);
             if (StrUtil.isBlank(userId)) {
-                return;
+                return false;
             }
             JSONObject data = requestData(authorized(HttpRequest.get(
                     baseUrl + "/api/v2/users/" + encode(userId) + "/reviews?limit=50"), token)
                     .execute(), "读取我的猹评");
-            JSONArray items = data.getJSONArray("items");
-            if (items != null) {
-                for (int index = 0; index < items.size(); index++) {
-                    JSONObject item = items.getJSONObject(index);
-                    if (item == null) {
-                        continue;
-                    }
-                    long id = longValue(item, "id");
-                    if (visibleReview(item)) {
-                        alive.add(id);
-                    } else if (isFoldedReview(item)) {
-                        // 折叠是站点给的直接证据，和「查不到」区别对待，见 reconcile 的说明。
-                        folded.add(id);
-                    }
+            if (!(data.get("items") instanceof JSONArray items)) {
+                return false;
+            }
+            for (Object entry : items) {
+                if (!(entry instanceof JSONObject item) || longValue(item, "id") <= 0) {
+                    return false;
+                }
+                long id = longValue(item, "id");
+                if (visibleReview(item)) {
+                    alive.add(id);
+                } else if (isFoldedReview(item)) {
+                    folded.add(id);
                 }
             }
         } catch (Exception e) {
             System.out.println("[观猹] 猹评对账失败，跳过：" + safeMessage(e.getMessage()));
-            // 对账失败时 lastFolded 保持 0，避免把上一次的计数当成这次的。
-            return;
+            return false;
         }
         int lost = ledger.reconcile(alive, folded);
         ledger.save(new File(stateDir, LEDGER_FILE));
@@ -1501,6 +1564,7 @@ public class WatchaCheckInTask extends CheckInTask {
             run.block.addLine("猹评台账：已达停写阈值"
                     + (until == null ? "" : "，预计 " + until + " 恢复"));
         }
+        return !ledger.suspect();
     }
 
     /**
@@ -1553,20 +1617,22 @@ public class WatchaCheckInTask extends CheckInTask {
         }
     }
 
-    /** 我在这个产品下有没有猹评。读不到时按「没评过」处理，让后续去评，评重了服务端会拦。 */
+    /** 无法核实是否已评时保守跳过，避免重复提交。 */
     private boolean reviewedByMe(String token, int productId) {
         try {
             JSONObject data = requestData(authorized(HttpRequest.get(
                     baseUrl + "/api/v2/products/" + productId + "/reviews/user"), token)
                     .execute(), "读取我的猹评");
             JSONArray reviews = data.getJSONArray("reviews");
-            return reviews != null && !reviews.isEmpty();
+            if (reviews == null) {
+                throw new IllegalStateException("猹评列表缺失");
+            }
+            return !reviews.isEmpty();
         } catch (RuntimeException e) {
             if (isCaptcha(e)) {
                 throw e;
             }
-            System.out.println("[观猹] 无法确认产品 #" + productId + " 是否评过：" + safeMessage(e.getMessage()));
-            return false;
+            throw new IllegalStateException("无法确认是否已评，跳过提交", e);
         }
     }
 
@@ -1750,11 +1816,10 @@ public class WatchaCheckInTask extends CheckInTask {
             // 读不到自己的帖子就没法判断今天发没发过、发到过哪个产品；宁可少发也不重复。
             // 但不能说成「今日已发过」——那是没发生过的事，会把排查方向带偏。
             System.out.println("[观猹] 无法确认今日是否已发帖：" + safeMessage(e.getMessage()));
-            run.block.addLine("本周帖子：已跳过");
-            run.block.addLine("原因：", "读不到自己的帖子列表，无法确认今天是否已发过");
-            return;
+            posts = null;
         }
         if (posts == null) {
+            markPartial();
             run.block.addLine("本周帖子：已跳过");
             run.block.addLine("原因：", "读不到自己的帖子列表，无法确认今天是否已发过");
             return;
@@ -1800,6 +1865,7 @@ public class WatchaCheckInTask extends CheckInTask {
         WatchaAiCopywriter.DraftResult draft = copywriter.writePost(
                 target.name, target.slogan, target.categories, target.description, count);
         if (!draft.ok()) {
+            markPartial();
             run.block.addLine("本周帖子：已跳过");
             run.block.addLine("原因：", safeMessage(draft.failure));
             return;
@@ -1832,15 +1898,16 @@ public class WatchaCheckInTask extends CheckInTask {
                 baseUrl + "/api/v2/users/" + encode(userId) + "/posts?limit=20"), token)
                 .execute(), "读取我的帖子");
         JSONArray posts = data.getJSONArray("items");
-        if (posts == null) {
-            return new ArrayList<JSONObject>();
+        if (posts == null || (posts.isEmpty() && data.getInt("count", 0) > 0)) {
+            return null;
         }
         List<JSONObject> items = new ArrayList<JSONObject>();
         for (int index = 0; index < posts.size(); index++) {
             JSONObject post = posts.getJSONObject(index);
-            if (post != null) {
-                items.add(post);
+            if (post == null || postDay(post.getStr("create_at")) == null) {
+                return null;
             }
+            items.add(post);
         }
         return items;
     }
@@ -1908,13 +1975,23 @@ public class WatchaCheckInTask extends CheckInTask {
     }
 
     static boolean sameDayShanghai(String createdAt, LocalDate day) {
-        if (StrUtil.isBlank(createdAt) || day == null) {
-            return false;
+        return day != null && day.equals(postDay(createdAt));
+    }
+
+    private static LocalDate postDay(String createdAt) {
+        if (StrUtil.isBlank(createdAt)) {
+            return null;
         }
+        String text = createdAt.trim().replace(' ', 'T');
         try {
-            return Instant.parse(createdAt.trim()).atZone(Clock.SHANGHAI).toLocalDate().equals(day);
+            return Instant.parse(text).atZone(Clock.SHANGHAI).toLocalDate();
         } catch (DateTimeParseException e) {
-            return createdAt.trim().startsWith(day.toString());
+            // 历史帖子有不带时区的北京时间。
+            try {
+                return java.time.LocalDateTime.parse(text).toLocalDate();
+            } catch (DateTimeParseException ignored) {
+                return null;
+            }
         }
     }
 
@@ -2109,7 +2186,8 @@ public class WatchaCheckInTask extends CheckInTask {
             headers.remove("Content-Type");
             headers.remove("Origin");
         }
-        return request.headerMap(headers, true).disableCookie().timeout(REQUEST_TIMEOUT);
+        requireRunning();
+        return request.headerMap(headers, true).disableCookie().timeout((int) Math.min(REQUEST_TIMEOUT, Math.max(1, remainingMillis())));
     }
 
     /**
@@ -2126,6 +2204,10 @@ public class WatchaCheckInTask extends CheckInTask {
      * @return 可用的令牌；换不到时原样返回，交给服务端裁定
      */
     private String freshenIfNeeded(String token) {
+        // 经鉴权接口明确拒绝并换新后，后续调用仍可能传入原始令牌。
+        if (StrUtil.isNotBlank(activeToken)) {
+            token = activeToken;
+        }
         long expiresAt = WatchaSession.expiresAt(token);
         if (expiresAt <= 0) {
             // 解不出 exp（不是三段式 JWT）：不擅自换令牌，免得把正常令牌换坏。
@@ -2135,15 +2217,9 @@ public class WatchaCheckInTask extends CheckInTask {
         if (expiresAt - TOKEN_REFRESH_MARGIN_SECONDS > nowSeconds) {
             return token;
         }
-        // 已经换过、且手里这个还能用一会儿，就直接用它，免得一次等待里反复换。
-        if (StrUtil.isNotBlank(activeToken)
-                && WatchaSession.expiresAt(activeToken) - TOKEN_REFRESH_MARGIN_SECONDS > nowSeconds) {
-            return activeToken;
-        }
-        // 节流：站点万一签发比余量更短的令牌（例如只剩 60 秒），上面两条都会落空，
-        // 结果变成一个请求换一次令牌。真实令牌是 15 分钟，但别把这种极端情况变成请求风暴。
+        // 短效令牌可能本身就没有 120 秒有效期，避免每个请求都重复刷新。
         if (nowSeconds - lastRefreshAtSeconds < REFRESH_MIN_INTERVAL_SECONDS) {
-            return StrUtil.isBlank(activeToken) ? token : activeToken;
+            return token;
         }
         String refresh = currentRefreshToken();
         if (StrUtil.isBlank(refresh)) {

@@ -58,6 +58,7 @@ public final class WatchaWarning {
 
     /** 最近一次警告的时间（站点给的 create_at，不是我们跑任务的时刻）。 */
     private Instant since;
+    private Instant recordedUntil;
     /** 警告的原始文案，用来展示与去重。 */
     private String reason = "";
     /** 这条警告对应的站内通知 id，用来判断是不是已经记过。 */
@@ -72,14 +73,18 @@ public final class WatchaWarning {
     /** 从文件读；文件不存在返回空记录（没有警告）。 */
     public static WatchaWarning read(File file) {
         WatchaWarning warning = new WatchaWarning();
-        if (file == null || !file.isFile()) {
+        if (file == null || WatchaState.missing(file.toPath())) {
             return warning;
         }
         try {
-            JSONObject json = JSONUtil.parseObj(StateStore.readText(file.toPath()));
+            JSONObject json = WatchaState.read(file.toPath());
             warning.since = parseInstant(json.getStr("since"));
             warning.reason = StrUtil.nullToEmpty(json.getStr("reason"));
             warning.noticeId = StrUtil.nullToEmpty(json.getStr("notice_id"));
+            warning.recordedUntil = parseInstant(json.getStr("until"));
+            if (warning.since == null || (json.containsKey("until") && warning.recordedUntil == null)) {
+                throw new IllegalArgumentException("缺少有效的停写时间");
+            }
             JSONArray array = json.getJSONArray("history");
             if (array != null) {
                 for (int index = 0; index < array.size(); index++) {
@@ -159,7 +164,9 @@ public final class WatchaWarning {
                     .set("reason", item.reason));
         }
         json.set("history", array);
-        StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString());
+        if (StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString()) == null) {
+            throw new IllegalStateException("观猹停写记录保存失败");
+        }
     }
 
     /**
@@ -188,9 +195,17 @@ public final class WatchaWarning {
         return unreadable;
     }
 
-    /** 停写结束时刻（那之后恢复发布）。 */
-    Instant until() {
-        return since == null ? null : since.plus(Duration.ofDays(WINDOW_DAYS));
+    public Instant since() {
+        return since;
+    }
+
+    /** 兼容只存 since 的旧记录，已有的较长整改期也不能被缩短。 */
+    public Instant until() {
+        if (since == null) {
+            return null;
+        }
+        Instant end = since.plus(Duration.ofDays(WINDOW_DAYS));
+        return recordedUntil != null && recordedUntil.isAfter(end) ? recordedUntil : end;
     }
 
     /** 停写结束时间，展示用；没有记录返回空串。 */

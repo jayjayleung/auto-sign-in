@@ -199,7 +199,10 @@ final class SiemensPipeline {
         if (StrUtil.isBlank(myUid)) {
             return null;
         }
-        // 兄弟容器的提问是几分钟前刚写进文件的，重读一次才看得到。
+        return StateStore.withFileLock(file, () -> claimNext(myUid));
+    }
+
+    private String[] claimNext(String myUid) {
         reload();
         JSONArray rounds = store.getJSONArray("rounds");
         for (int i = rounds.size() - 1; i >= 0; i--) {
@@ -249,6 +252,7 @@ final class SiemensPipeline {
     }
 
     private void claimQuestion(JSONObject round, String myUid) {
+        round.set("answerFailed", false);
         round.set("claimUid", myUid);
         round.set("claimAt", LocalDate.now(Clock.SHANGHAI).toString());
         save();
@@ -259,13 +263,13 @@ final class SiemensPipeline {
         if (StrUtil.isBlank(qid) || StrUtil.isBlank(myUid)) {
             return;
         }
-        reload();
-        JSONObject round = findRound(store.getJSONArray("rounds"), qid);
-        if (round == null || !myUid.equals(round.getStr("claimUid"))) {
-            return;
-        }
-        round.set("answerFailed", true);
-        save();
+        update(() -> {
+            JSONObject round = findRound(store.getJSONArray("rounds"), qid);
+            if (round == null || !myUid.equals(round.getStr("claimUid"))) {
+                return;
+            }
+            round.set("answerFailed", true);
+        });
     }
 
     /**
@@ -276,14 +280,14 @@ final class SiemensPipeline {
         if (StrUtil.isBlank(qid)) {
             return;
         }
-        reload();
-        JSONObject round = findRound(store.getJSONArray("rounds"), qid);
-        if (round == null || Boolean.TRUE.equals(round.getBool("adoptClosed"))) {
-            return;
-        }
-        round.set("adoptClosed", true);
-        round.set("adoptClosedAt", LocalDate.now(Clock.SHANGHAI).toString());
-        save();
+        update(() -> {
+            JSONObject round = findRound(store.getJSONArray("rounds"), qid);
+            if (round == null || Boolean.TRUE.equals(round.getBool("adoptClosed"))) {
+                return;
+            }
+            round.set("adoptClosed", true);
+            round.set("adoptClosedAt", LocalDate.now(Clock.SHANGHAI).toString());
+        });
     }
 
     /** 问题问出来太久就不再等兄弟账号回答：站点采纳期有限，列表里也早翻不到它了。 */
@@ -395,25 +399,25 @@ final class SiemensPipeline {
         }
         try {
             // 兄弟容器可能刚写过文件，先重读再改，否则保存时会把别人的轮次盖掉。
-            reload();
-            JSONArray rounds = store.getJSONArray("rounds");
-            if (findRound(rounds, qid) != null) {
-                return;
-            }
-            JSONObject round = JSONUtil.createObj();
-            round.set("qid", qid);
-            round.set("cid", StrUtil.blankToDefault(cid, SiemensAnswerActions.BOARD_ID));
-            round.set("askerUid", myUid);
-            round.set("askedAt", LocalDate.now(Clock.SHANGHAI).toString());
-            if (StrUtil.isNotBlank(title)) {
-                round.set("title", title);
-            }
-            if (StrUtil.isNotBlank(body)) {
-                round.set("body", body);
-            }
-            rounds.put(round);
-            trim(rounds);
-            save();
+            update(() -> {
+                JSONArray rounds = store.getJSONArray("rounds");
+                if (findRound(rounds, qid) != null) {
+                    return;
+                }
+                JSONObject round = JSONUtil.createObj();
+                round.set("qid", qid);
+                round.set("cid", StrUtil.blankToDefault(cid, SiemensAnswerActions.BOARD_ID));
+                round.set("askerUid", myUid);
+                round.set("askedAt", LocalDate.now(Clock.SHANGHAI).toString());
+                if (StrUtil.isNotBlank(title)) {
+                    round.set("title", title);
+                }
+                if (StrUtil.isNotBlank(body)) {
+                    round.set("body", body);
+                }
+                rounds.put(round);
+                trim(rounds);
+            });
             System.out.println("[西门子] 记录本轮提问：" + qid);
         } catch (Exception e) {
             System.out.println("[西门子] 记录提问失败：" + e.getMessage());
@@ -431,18 +435,18 @@ final class SiemensPipeline {
                 return;
             }
             // 提问方可能刚写过文件，先重读再改，否则保存时会把它的新轮次盖掉。
-            reload();
-            JSONArray rounds = store.getJSONArray("rounds");
-            JSONObject round = findRound(rounds, qid);
-            if (round == null || round.getJSONObject("answer") != null) {
-                return;
-            }
-            JSONObject answer = JSONUtil.createObj();
-            answer.set("aid", mine.getStr("A_ID"));
-            answer.set("uid", myUid);
-            answer.set("at", LocalDate.now(Clock.SHANGHAI).toString());
-            round.set("answer", answer);
-            save();
+            update(() -> {
+                JSONArray rounds = store.getJSONArray("rounds");
+                JSONObject round = findRound(rounds, qid);
+                if (round == null || round.getJSONObject("answer") != null) {
+                    return;
+                }
+                JSONObject answer = JSONUtil.createObj();
+                answer.set("aid", mine.getStr("A_ID"));
+                answer.set("uid", myUid);
+                answer.set("at", LocalDate.now(Clock.SHANGHAI).toString());
+                round.set("answer", answer);
+            });
             System.out.println("[西门子] 记录本轮回答：" + qid + "/" + mine.getStr("A_ID"));
         } catch (Exception e) {
             System.out.println("[西门子] 记录回答失败：" + e.getMessage());
@@ -509,7 +513,6 @@ final class SiemensPipeline {
         JSONArray rounds = store.getJSONArray("rounds");
         Set<String> siblings = accountIds();
         int checked = 0;
-        boolean changed = false;
         for (int i = rounds.size() - 1; i >= 0; i--) {
             JSONObject round = rounds.getJSONObject(i);
             if (round == null || Boolean.TRUE.equals(round.getBool("adopted"))
@@ -538,18 +541,17 @@ final class SiemensPipeline {
                 recorded.set("aid", answer.getStr("A_ID"));
                 recorded.set("uid", uid);
                 recorded.set("at", dateOf(answer.getStr("A_InputTime")));
-                round.set("answer", recorded);
-                changed = true;
-                System.out.println("[西门子] 补登记兄弟账号的回答：" + qid + "/" + answer.getStr("A_ID"));
-                if (answer.getInt("IsBestAnswer", 0) == 1) {
-                    round.set("adopted", true);
-                    round.set("adoptedAt", dateOf(answer.getStr("A_UpdateTime")));
-                }
+                updateRound(qid, latest -> {
+                    if (latest.getJSONObject("answer") == null) {
+                        latest.set("answer", recorded);
+                        if (answer.getInt("IsBestAnswer", 0) == 1) {
+                            latest.set("adopted", true);
+                            latest.set("adoptedAt", dateOf(answer.getStr("A_UpdateTime")));
+                        }
+                    }
+                });
                 break;
             }
-        }
-        if (changed) {
-            save();
         }
     }
 
@@ -601,16 +603,15 @@ final class SiemensPipeline {
             String cid = round.getStr("cid");
             // 站点允许提问者 7 天内采纳，超期或用「无满意答案」关闭后就再也采纳不了。
             if (isQuestionClosed(qid)) {
-                round.set("adoptClosed", true);
-                round.set("adoptClosedAt", LocalDate.now(Clock.SHANGHAI).toString());
-                save();
+                markQuestionClosed(qid);
                 System.out.println("[西门子] 问题已关闭，跳过采纳：" + qid);
                 continue;
             }
             if (adopt(qid, cid, aid, answerer)) {
-                round.set("adopted", true);
-                round.set("adoptedAt", LocalDate.now(Clock.SHANGHAI).toString());
-                save();
+                updateRound(qid, latest -> {
+                    latest.set("adopted", true);
+                    latest.set("adoptedAt", LocalDate.now(Clock.SHANGHAI).toString());
+                });
                 System.out.println("[西门子] 已采纳兄弟账号的回答：" + qid + "/" + aid);
             }
         }
@@ -726,13 +727,17 @@ final class SiemensPipeline {
     }
 
     private void markCommented(JSONObject round, String uid) {
-        JSONArray commentedBy = round.getJSONArray("commentedBy");
-        if (commentedBy == null) {
-            commentedBy = new JSONArray();
-            round.set("commentedBy", commentedBy);
-        }
-        commentedBy.put(uid);
-        save();
+        updateRound(round.getStr("qid"), latest -> {
+            if (alreadyCommented(latest, uid)) {
+                return;
+            }
+            JSONArray commentedBy = latest.getJSONArray("commentedBy");
+            if (commentedBy == null) {
+                commentedBy = new JSONArray();
+                latest.set("commentedBy", commentedBy);
+            }
+            commentedBy.put(uid);
+        });
     }
 
     /** 这个账号上次互评是哪天；没互评过或记录读不到时返回 null。 */
@@ -814,29 +819,29 @@ final class SiemensPipeline {
     }
 
     void markSiblingComment(String uid) {
-        load();
-        JSONObject comments = store.getJSONObject("siblingComments");
-        if (comments == null) {
-            comments = JSONUtil.createObj();
-            store.set("siblingComments", comments);
-        }
-        comments.set(uid, LocalDate.now(Clock.SHANGHAI).toString());
-        save();
+        update(() -> {
+            JSONObject comments = store.getJSONObject("siblingComments");
+            if (comments == null) {
+                comments = JSONUtil.createObj();
+                store.set("siblingComments", comments);
+            }
+            comments.set(uid, LocalDate.now(Clock.SHANGHAI).toString());
+        });
     }
 
     // ==================== 账号与问答发现 ====================
 
     private void registerAccount(String myUid) {
-        load();
-        JSONArray accounts = store.getJSONArray("accounts");
-        for (int i = 0; i < accounts.size(); i++) {
-            if (myUid.equals(accounts.getStr(i))) {
-                return;
+        update(() -> {
+            JSONArray accounts = store.getJSONArray("accounts");
+            for (int i = 0; i < accounts.size(); i++) {
+                if (myUid.equals(accounts.getStr(i))) {
+                    return;
+                }
             }
-        }
-        accounts.put(myUid);
-        save();
-        System.out.println("[西门子] 登记账号到轮次文件：" + myUid + "（共 " + accounts.size() + " 个）");
+            accounts.put(myUid);
+            System.out.println("[西门子] 登记账号到轮次文件：" + myUid + "（共 " + accounts.size() + " 个）");
+        });
     }
 
     /** 已经登记过的兄弟账号 ID。 */
@@ -914,10 +919,14 @@ final class SiemensPipeline {
                     round.set("adoptClosed", true);
                 }
             }
-            rounds.put(round);
+            update(() -> {
+                JSONArray latest = store.getJSONArray("rounds");
+                if (findRound(latest, qid) == null) {
+                    latest.put(round);
+                    trim(latest);
+                }
+            });
         }
-        trim(rounds);
-        save();
     }
 
     /** 「我的提问」页面上的问答，返回 {qid, cid} 列表。 */
@@ -998,28 +1007,44 @@ final class SiemensPipeline {
         store.set("accounts", new JSONArray());
         store.set("rounds", new JSONArray());
         store.set("siblingComments", JSONUtil.createObj());
-        if (file == null || !Files.exists(file)) {
+        if (file == null || Files.notExists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             return;
         }
         try {
             String text = StateStore.readText(file);
-            JSONObject saved = JSONUtil.parseObj(text);
-            if (saved != null) {
-                if (saved.getJSONArray("accounts") == null) {
-                    saved.set("accounts", new JSONArray());
-                }
-                if (saved.getJSONArray("rounds") == null) {
-                    saved.set("rounds", new JSONArray());
-                }
-                if (saved.getJSONObject("siblingComments") == null) {
-                    saved.set("siblingComments", JSONUtil.createObj());
-                }
-                store = saved;
+            if (StrUtil.isBlank(text)) {
+                throw new IllegalStateException("轮次文件为空");
             }
+            JSONObject saved = JSONUtil.parseObj(text);
+            if (saved.containsKey("accounts") && !(saved.get("accounts") instanceof JSONArray)
+                    || saved.containsKey("rounds") && !(saved.get("rounds") instanceof JSONArray)
+                    || saved.containsKey("siblingComments") && !(saved.get("siblingComments") instanceof JSONObject)) {
+                throw new IllegalStateException("轮次文件结构异常");
+            }
+            store.putAll(saved);
         } catch (Exception e) {
-            // 文件损坏时按空文件处理，下一轮重新发现即可。
-            System.out.println("[西门子] 轮次文件解析失败，按空处理：" + e.getMessage());
+            store = null;
+            throw new IllegalStateException("轮次文件不可读，保留原文件", e);
         }
+    }
+
+    /** 先在锁外取远端结果，再在锁内按 ID 更新最新记录。 */
+    private void updateRound(String qid, java.util.function.Consumer<JSONObject> change) {
+        update(() -> {
+            JSONObject latest = findRound(store.getJSONArray("rounds"), qid);
+            if (latest != null) {
+                change.accept(latest);
+            }
+        });
+    }
+
+    private void update(Runnable change) {
+        StateStore.withFileLock(file, () -> {
+            reload();
+            change.run();
+            save();
+            return null;
+        });
     }
 
     private void save() {
@@ -1027,7 +1052,9 @@ final class SiemensPipeline {
             return;
         }
         // 三个容器共写同一个文件，必须原子改名，避免读到写了一半的 JSON。
-        StateStore.of(file.getParent()).writeAtomic(file, store.toString());
+        if (StateStore.of(file.getParent()).writeAtomic(file, store.toString()) == null) {
+            throw new IllegalStateException("轮次文件保存失败");
+        }
     }
 
     static JSONObject findRound(JSONArray rounds, String qid) {

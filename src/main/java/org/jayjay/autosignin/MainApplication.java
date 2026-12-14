@@ -54,12 +54,15 @@ public class MainApplication {
         }
         // 标记「正在跑」：运行记录只在结束后才写，没有这份标记的话，
         // 看板在跑的那二十几分钟里只能显示「今日未跑」，看起来像没跑成。
-        RunState.markRunning(stateDir, startedAt);
         try {
+            RunState.markRunning(stateDir, startedAt);
             runAll(stateDir, startedAt);
         } finally {
-            RunState.markFinished(stateDir, Instant.now());
-            lock.release();
+            try {
+                RunState.markFinished(stateDir, Instant.now());
+            } finally {
+                lock.release();
+            }
         }
     }
 
@@ -120,15 +123,13 @@ public class MainApplication {
      * 那样后面的站点全都不会执行，运行记录和通知也一起丢掉。这里统一转成一条失败消息，
      * 让「一个站点出事不影响其他站点」在入口层真正成立。
      * <p>
-     * 超时处理只「放弃等待」，**不强杀线程**：任务可能正写到一半状态文件，
-     * 中断它反而留下半截数据。放弃后该站点按失败上报，本轮继续跑其余站点；
-     * 遗留的线程会在站点自己的请求超时后结束，容器随主流程退出。
+     * 超时后请求中断工作线程。站点内的可选步骤要留意截止时间，已发出的请求可能仍在处理。
      *
      * @param timeoutMinutes 等待上限（分钟）；≤0 表示不限
      */
     static NotificationSection runSite(SiteModule site, int timeoutMinutes) {
         return timeoutMinutes <= 0
-                ? runSiteNow(site)
+                ? runSiteNow(site, 0)
                 : runSiteWithTimeout(site, java.time.Duration.ofMinutes(timeoutMinutes));
     }
 
@@ -144,7 +145,8 @@ public class MainApplication {
             return thread;
         });
         try {
-            Future<NotificationSection> future = executor.submit(() -> runSiteNow(site));
+            long deadline = System.nanoTime() + timeout.toNanos();
+            Future<NotificationSection> future = executor.submit(() -> runSiteNow(site, deadline));
             return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             return timeoutSection(site, timeout);
@@ -161,10 +163,11 @@ public class MainApplication {
     }
 
     /** 真正执行任务的那一层，不含超时逻辑。 */
-    private static NotificationSection runSiteNow(SiteModule site) {
+    private static NotificationSection runSiteNow(SiteModule site, long deadline) {
         CheckInTask task = null;
         try {
             task = site.newTask();
+            task.setDeadlineNanos(deadline);
             return task.run().getNotificationSection();
         } catch (Exception e) {
             return failureSection(site, task, e);

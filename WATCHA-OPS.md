@@ -46,8 +46,14 @@ docker logs --tail 60 auto-sign-in | grep 观猹
 - `会话已失效，需要重新登录` —— refresh 到期或失效，程序自己会重登；连着几天出现说明密码变了
 - `浏览器通道不可用，回退 HTTP` —— Chrome 起不来，签到不受影响，但指纹会退化。若连续多天出现，看下一行是不是又打了「已下载浏览器」：说明它在重新下载，见下方「浏览器每天重下」
 - `任务失败：...需要完成验证码` —— 触发 449，停一天再看
-- `今日猹评：已自动停写（台账安全阀，非故障）` —— 连续两条猹评消失，**先去人工看账号**。停写期从第一次达到阈值那天起算，满 7 天自动恢复，推送里会写「停写至」。确认账号没问题时想立刻恢复，删台账即可。
-- `今日猹评：已停写（解封时间未知）` —— `watcha-restriction.json` 坏了。程序不会覆盖坏文件，确认账号没问题后删掉它即可。
+- `今日猹评：已自动停写（台账安全阀，非故障）` —— 累计两条猹评消失或被折叠，**先去人工看账号**。停写期从第一次达到阈值那天起算，满 7 天自动恢复，推送里会写「停写至」。请保留原台账供核对。
+- `今日猹评：已停写（解封时间未知）` —— `watcha-restriction.json` 坏了。程序不会覆盖坏文件，核实站点处罚后恢复对应账号的记录。
+
+## 哪些情况需要排查
+
+- 签到状态缺失或签到失败时，本轮停止后续发布。先核实站点签到结果和登录状态。
+- 签到成功后，若无法核实站内警告或已发猹评，暂停本轮发布，记录为部分完成。已知的禁言、警告和台账停写仍会显示。
+- 发帖列表缺失或帖子时间无法解析时，跳过发帖。草稿连续未通过校验、生成服务出错也会记为部分完成。按计划休息、已完成和试运行不会因此计入异常。
 
 ## 站点警告、禁言和本地熔断是三件事
 
@@ -57,7 +63,7 @@ docker logs --tail 60 auto-sign-in | grep 观猹
 |---|---|---|---|
 | 谁判定的 | 我们自己回查推断，可能误判 | 站点在站内通知里判「疑似 AI 生成」 | 站点直接返回，带解封时间 |
 | 存在哪 | `watcha-review-ledger.json` 的 `strikes` / `paused_since` | `watcha-warning.json` | `watcha-restriction.json` |
-| 怎么恢复 | 满 7 天自动清零，或人工删台账 | 警告发出后满 7 天自动恢复 | 到期自动失效，什么都不用做 |
+| 怎么恢复 | 满 7 天自动清零 | 警告发出后满 7 天自动恢复 | 到期自动失效，什么都不用做 |
 | 期间做什么 | 不发猹评 | 不发猹评/回评/帖子，**签到和领奖照常** | 不发猹评/回评/帖子，**签到和领奖照常** |
 | 看板级别 | 红（需要处理） | 黄（有提示） | 黄（有提示） |
 
@@ -110,31 +116,24 @@ sed -i 's/^WATCHA_PUBLISH_REVIEW=.*/WATCHA_PUBLISH_REVIEW=false/' .env && docker
 
 ## 怎么恢复停写
 
-台账停写期满 7 天会自己恢复，不用管。想提前恢复：确认账号没问题后，清空台账即可（下一次运行重建）：
+台账停写满 7 天后自动恢复。站点警告至少停写 7 天，禁言按站点给出的期限处理。状态文件不可读时保留原件，核实站点记录后再从可信备份恢复，避免误删其他账号的停写记录。
 
-```bash
-rm -f state/auto-sign-in/watcha-review-ledger.json
-```
-
-站点警告同理，删掉警告文件即可提前恢复（**但站点已经警告过一次，再犯就是封 7 天，不建议**）：
-
-```bash
-rm -f state/auto-sign-in/watcha-warning.json
-```
+提交前台账会写入 pending，收到有效 ID 后转入已发布列表。提交结果未确认时暂停发布，下一轮会自动核对。若一直无法确认，请先检查对应产品的个人猹评列表和站点通知。
 
 台账里的 `paused_since` 记着停写从哪天开始，`strikes` 是累计的消失条数。到期时两者一起清零，下一次再触发会重新计时。
 
 ## 状态文件在哪
 
+下表路径相对于示例 Compose 的账号目录 `state/auto-sign-in/watcha/<账号哈希>/`。哈希为登录名去掉首尾空白后 SHA-1 的前 12 个十六进制字符。首次升级需重新登录，程序仅回读旧状态根目录中尚未在账号目录创建的台账、禁言和警告。旧会话与浏览器资料不会迁移。
+
 | 路径 | 内容 |
 |---|---|
-| `state/auto-sign-in/watcha-session.json` | access/refresh 令牌（等价于 cookie，别外传） |
-| `state/auto-sign-in/watcha-review-ledger.json` | 发过的猹评、累计违规次数、停写开始日（熔断依据） |
-| `state/auto-sign-in/watcha-warning.json` | 站点警告：站内通知原文、通知 id、停写到期时间 |
-| `state/auto-sign-in/watcha-restriction.json` | 站点给的限期禁言：解封时间与站点原文（到期自动失效） |
-| `state/auto-sign-in/watcha-browser/` | 浏览器资料目录（cookie、localStorage） |
-| `state/auto-sign-in/trials/` | 试用截图（上传成功后即删） |
-| `state/auto-sign-in/siemens-*` | 西门子那边的状态，和观猹无关 |
+| `watcha-session.json` | access/refresh 令牌（等价于 cookie，别外传） |
+| `watcha-review-ledger.json` | 发过的猹评、累计违规次数、停写开始日（熔断依据） |
+| `watcha-warning.json` | 站点警告：站内通知原文、通知 id、停写到期时间 |
+| `watcha-restriction.json` | 站点给的限期禁言：解封时间与站点原文（到期自动失效） |
+| `watcha-browser/` | 浏览器资料目录（cookie、localStorage） |
+| `trials/` | 试用截图（本轮使用后清理，试运行跳过截图） |
 
 ## 参数在哪调
 
@@ -145,11 +144,11 @@ rm -f state/auto-sign-in/watcha-warning.json
 | `WATCHA_REVIEW_PERSONA` | medium | 账号风格：short / medium / long |
 | `WATCHA_REVIEW_QUIET_WEEK_RATE` | 0.3 | 整周几乎不写的概率，决定空档频率 |
 | `WATCHA_REVIEW_OFF_QUEST_RATE` | 0.15 | 写普通产品而不是推荐位的概率 |
-| `WATCHA_REVIEW_DELAY_MINUTES` | 25 | 提交前随机等待上限 |
+| `WATCHA_REVIEW_DELAY_MINUTES` | 25 | 提交前随机等待上限，按站点剩余时间缩短 |
 | `WATCHA_POST_QUIET_WEEK_RATE` | 0.4 | 整周不排帖子的概率（其余周排 2-3 篇） |
 | `WATCHA_POST_REPEAT_DAYS` | 7 | 同一产品多少天内不再发第二篇帖子 |
 | `WATCHA_POST_FORCE` | false | 忽略帖子节奏强制发一篇（调试用） |
-| `WATCHA_REVIEW_DRY_RUN` | false | 只出草稿不提交 |
+| `WATCHA_REVIEW_DRY_RUN` | false | 猹评、回评不提交，不上传或镜像配图 |
 | `WATCHA_REVIEW_SHOT` | true | 配图用试用截图（直传站内） |
 | `WATCHA_REVIEW_FORCE` | false | 忽略节奏强制发一条（调试用） |
 

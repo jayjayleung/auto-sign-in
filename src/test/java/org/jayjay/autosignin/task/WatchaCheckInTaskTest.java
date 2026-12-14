@@ -43,6 +43,7 @@ public class WatchaCheckInTaskTest {
     private String baseUrl;
     private final AtomicInteger checkInRequests = new AtomicInteger();
     private final AtomicInteger balanceRequests = new AtomicInteger();
+    private final AtomicReference<String> balanceAuth = new AtomicReference<>();
     private final AtomicInteger claimedGuazi = new AtomicInteger();
     private volatile boolean balanceFailsAfterFirst;
     private final AtomicReference<String> authorization = new AtomicReference<>();
@@ -61,6 +62,8 @@ public class WatchaCheckInTaskTest {
     private volatile boolean postingClaimed;
     private volatile boolean thinProducts;
     private volatile boolean myReviewExists;
+    private volatile boolean delayReviewVisibility;
+    private volatile boolean omitReviewId;
     private volatile int weeklyPostCount;
     private volatile boolean postProgressLags;
     private volatile int pendingPosts;
@@ -161,6 +164,8 @@ public class WatchaCheckInTaskTest {
     public void setUp() throws IOException {
         stateDir = java.nio.file.Files.createTempDirectory("watcha-test-state").toFile();
         stateDir.deleteOnExit();
+        stateDir = java.nio.file.Files.createDirectories(new WatchaState(stateDir.toPath(),
+                java.util.Map.of("WATCHA_USERNAME", "user@example.com")).directory()).toFile();
         checkInRequests.set(0);
         balanceRequests.set(0);
         claimedGuazi.set(0);
@@ -826,8 +831,11 @@ public class WatchaCheckInTaskTest {
         task.run();
 
         assertTrue("要真的请求过通知接口", notificationRequests.get() > 0);
-        assertEquals("通知读不到不算真实异常", SiteResult.OK,
+        assertEquals("无法核实站点警告，保留签到结果并暂停发布", SiteResult.PARTIAL,
                 task.getNotificationSection().getResult());
+        assertEquals(0, reviewPosts.get());
+        assertEquals(0, aiRequests.get());
+        assertTrue(task.getMessageBlocks().toString().contains("无法核实站内警告"));
         assertEquals("签到照常", 1, checkInRequests.get());
     }
 
@@ -1337,6 +1345,7 @@ public class WatchaCheckInTaskTest {
 
         assertEquals(0, discussRequests.get());
         String message = task.getMessageBlocks().get(1).toString();
+        assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
         // 不能报成「今日已发过」：今天根本没发，那是没发生过的事，会把排查方向带偏。
         assertFalse("读不到列表不等于今天发过：" + message, message.contains("今日已发过"));
         assertTrue("要如实说读不到帖子列表：" + message, message.contains("读不到自己的帖子列表"));
@@ -1629,6 +1638,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, reviewRequests.get());
         assertEquals(0, discussRequests.get());
         String quest = task.getMessageBlocks().get(1).toString();
+        assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
         assertTrue(quest.contains("文案生成失败"));
         assertTrue(quest.contains("busy"));
         assertTrue(quest.contains("本周帖子：已跳过\n原因：文案生成失败：busy"));
@@ -1824,6 +1834,7 @@ public class WatchaCheckInTaskTest {
 
         assertEquals("被拒后应当换一次令牌", 1, refreshRequests.get());
         assertEquals("重试应当让猹评最终发出去", 1, reviewPosts.get());
+        assertTrue("换新后，余额等后续请求也要用新令牌", reviewAuth.get().equals(balanceAuth.get()));
         assertEquals("不该因为一次 401 就判失败", SiteResult.OK,
                 task.getNotificationSection().getResult());
     }
@@ -1987,7 +1998,7 @@ public class WatchaCheckInTaskTest {
         environment.put("WATCHA_USERNAME", "user@example.com");
         environment.put("WATCHA_PASSWORD", "secret-password");
         // 状态目录指到临时目录，别让测试读到真实的会话和台账
-        environment.put("WATCHA_STATE_DIR", stateDir.getAbsolutePath());
+        environment.put("WATCHA_STATE_DIR", stateDir.getParentFile().getParent());
         return environment;
     }
 
@@ -2158,6 +2169,7 @@ public class WatchaCheckInTaskTest {
         if (authRejected(exchange)) {
             return;
         }
+        balanceAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
         int count = balanceRequests.incrementAndGet();
         if (balanceFailsAfterFirst && count > 1) {
             json(exchange, 500, "{\"statusCode\":500,\"message\":\"busy\"}");
@@ -2262,8 +2274,8 @@ public class WatchaCheckInTaskTest {
                 }
                 reviewBody.set(requestBody);
                 reviewPosts.incrementAndGet();
-                myReviewExists = true;
-                json(exchange, 200, "{\"statusCode\":200,\"data\":{\"id\":9001}}");
+                myReviewExists = !delayReviewVisibility;
+                json(exchange, 200, omitReviewId ? "{\"statusCode\":200,\"data\":{}}" : "{\"statusCode\":200,\"data\":{\"id\":9001}}");
                 return;
             }
             // 回评目标：一条别人写的、内容和时间都合格的猹评。
@@ -2413,7 +2425,8 @@ public class WatchaCheckInTaskTest {
             max = Integer.parseInt(matcher.group(3));
         }
         int target = Math.max(min, Math.min(max, (min + max) / 2));
-        String fill = "我用切问把同一批资料过了两遍，第二遍明显快一些。";
+        String fill = "offTopic".equals(aiMode) ? "等水烧开还得好一会儿，索性把门口那双鞋洗了晾上。"
+                : "我用切问把同一批资料过了两遍，第二遍明显快一些。";
         StringBuilder all = new StringBuilder();
         while (all.length() < target) {
             all.append(fill);
@@ -2557,5 +2570,169 @@ public class WatchaCheckInTaskTest {
         try (OutputStream output = exchange.getResponseBody()) {
             output.write(bytes);
         }
+    }
+
+    private Map<String, String> reviewConfig() {
+        Map<String, String> cfg = accountWithAiDisabled();
+        cfg.put("WATCHA_PUBLISH_REVIEW", "true");
+        cfg.put("WATCHA_REVIEW_FORCE", "true");
+        cfg.put("WATCHA_REVIEW_DELAY_MINUTES", "0");
+        cfg.put("WATCHA_REPLY_RATE", "0");
+        cfg.put("WATCHA_REVIEW_OFF_QUEST_RATE", "0");
+        return cfg;
+    }
+
+    @Test
+    public void switchingAccountsRequiresNewLoginAndKeepsOriginalSession() {
+        Map<String, String> cfg = accountWithAiDisabled();
+        task(cfg).run();
+        loginBody.set(null);
+        cfg.put("WATCHA_USERNAME", "other@example.com");
+        task(cfg).run();
+        assertEquals("other@example.com", JSONUtil.parseObj(loginBody.get()).getStr("account"));
+        loginBody.set(null);
+        task(accountWithAiDisabled()).run();
+        assertNull(loginBody.get());
+    }
+
+    @Test
+    public void legacyRestrictionWithBrokenDateStopsSubmission() throws Exception {
+        Map<String, String> cfg = reviewConfig();
+        java.nio.file.Path old = java.nio.file.Path.of(cfg.get("WATCHA_STATE_DIR"), "watcha-restriction.json");
+        String invalid = "{\"since\":\"bad\",\"until\":\"2099-01-01T00:00:00Z\"}";
+        java.nio.file.Files.writeString(old, invalid);
+        questTask(cfg).run();
+        assertEquals(0, reviewPosts.get());
+        assertEquals(0, aiRequests.get());
+        assertEquals(invalid, java.nio.file.Files.readString(old));
+    }
+
+    @Test
+    public void reviewIdInResponseWinsOverDelayedListing() {
+        delayReviewVisibility = true;
+        questTask(reviewConfig()).run();
+        new WatchaCheckInTask(reviewConfig(), baseUrl, WatchaPause.NONE).run();
+        assertEquals(1, reviewPosts.get());
+        assertEquals(1, WatchaReviewLedger.load(new java.io.File(stateDir, "watcha-review-ledger.json")).publishedCount());
+    }
+
+    @Test
+    public void delayedReviewIsRecoveredAcrossRunsWithoutResubmission() {
+        delayReviewVisibility = true;
+        omitReviewId = true;
+        Map<String, String> cfg = reviewConfig();
+        java.io.File file = new java.io.File(stateDir, "watcha-review-ledger.json");
+        assertEquals(SiteResult.PARTIAL, questTask(cfg).run().getNotificationSection().getResult());
+        assertTrue(WatchaReviewLedger.load(file).pendingProduct() > 0);
+        new WatchaCheckInTask(cfg, baseUrl, WatchaPause.NONE).run();
+        assertEquals(1, reviewPosts.get());
+        myReviewExists = true;
+        new WatchaCheckInTask(cfg, baseUrl, WatchaPause.NONE).run();
+        assertEquals(1, reviewPosts.get());
+        assertEquals(0, WatchaReviewLedger.load(file).pendingProduct());
+        assertEquals(1, WatchaReviewLedger.load(file).publishedCount());
+    }
+
+    @Test
+    public void dryRunWithImageNeverMirrorsOrPublishes() {
+        Map<String, String> cfg = reviewConfig();
+        cfg.put("WATCHA_REVIEW_DRY_RUN", "true");
+        int product = 1;
+        while (product == 8 || !WatchaReviewPlan.planForced(java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")),
+                product, 0, WatchaReviewPlan.Persona.MEDIUM).image) {
+            product++;
+        }
+        productIds = new int[]{product};
+        questTask(cfg).run();
+        assertTrue(aiRequests.get() > 0);
+        assertEquals(0, reviewPosts.get());
+        assertEquals(0, mirrorCalls.get());
+    }
+
+    @Test
+    public void delaysFitRemainingSiteBudget() {
+        WatchaCheckInTask task = task(reviewConfig());
+        task.setDeadlineNanos(System.nanoTime() + java.time.Duration.ofMinutes(25).toNanos());
+        assertEquals(6, task.cappedDelay(20, 4));
+        assertEquals(12, task.cappedDelay(25, 2));
+        task.setDeadlineNanos(System.nanoTime() + java.time.Duration.ofSeconds(70).toNanos());
+        assertEquals(0, task.cappedDelay(25, 2));
+    }
+
+    @Test
+    public void failedDraftIsPartialAndNeverSubmitted() {
+        aiMode = "offTopic";
+        WatchaCheckInTask task = questTask(reviewConfig());
+        task.run();
+        assertEquals(1, checkInRequests.get());
+        assertEquals(2, aiRequests.get());
+        assertEquals(0, reviewPosts.get());
+        assertTrue(task.getMessageBlocks().toString().contains("没有带上产品材料"));
+        assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
+    }
+
+    @Test
+    public void missingPostListNeverCountsAsEmpty() {
+        WatchaCheckInTask task = questTask(accountWithAi());
+        String path = "/api/v2/users/10174946/posts";
+        server.removeContext(path);
+        server.createContext(path, exchange -> json(exchange, 200, "{\"statusCode\":200,\"data\":{}}"));
+        task.run();
+        assertEquals(0, discussRequests.get());
+        assertEquals(0, aiRequests.get());
+        assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
+    }
+
+    @Test
+    public void invalidPostTimeCannotPermitASecondPost() {
+        WatchaCheckInTask task = questTask(accountWithAi());
+        String path = "/api/v2/users/10174946/posts";
+        server.removeContext(path);
+        server.createContext(path, exchange -> json(exchange, 200,
+                "{\"statusCode\":200,\"data\":{\"items\":[{\"id\":5,\"create_at\":\"bad\"}]}}"));
+        task.run();
+        assertEquals(0, discussRequests.get());
+        assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
+    }
+
+    @Test
+    public void failedSignInWillNotProceedToPublish() {
+        WatchaCheckInTask task = questTask(reviewConfig());
+        String path = "/api/v2/checkins/today";
+        server.removeContext(path);
+        server.createContext(path, exchange -> json(exchange, 503, "{\"statusCode\":503,\"message\":\"busy\"}"));
+        task.run();
+        assertEquals(SiteResult.FAILED, task.getNotificationSection().getResult());
+        assertEquals(0, aiRequests.get());
+        assertEquals(0, reviewPosts.get());
+    }
+
+    @Test
+    public void missingCheckInStateDoesNotStartWrites() {
+        WatchaCheckInTask task = questTask(reviewConfig());
+        String path = "/api/v2/checkins/today";
+        server.removeContext(path);
+        server.createContext(path, exchange -> json(exchange, 200, "{\"statusCode\":200,\"data\":{}}"));
+        task.run();
+        assertEquals(0, checkInRequests.get());
+        assertEquals(0, reviewPosts.get());
+        assertEquals(SiteResult.FAILED, task.getNotificationSection().getResult());
+    }
+
+    @Test
+    public void lostReconciliationDoesNotEraseStrikesOrSubmit() throws Exception {
+        java.io.File file = new java.io.File(stateDir, "watcha-review-ledger.json");
+        String ledger = "{\"strikes\":1,\"published\":[{\"id\":11,\"product_id\":55,"
+                + "\"created_at\":\"2026-10-01T00:00:00Z\"}]}";
+        java.nio.file.Files.writeString(file.toPath(), ledger);
+        WatchaCheckInTask task = questTask(reviewConfig());
+        server.createContext("/api/v2/users/10174946/reviews", exchange ->
+                json(exchange, 200, "{\"statusCode\":200,\"data\":{}}"));
+        task.run();
+        assertEquals(1, checkInRequests.get());
+        assertEquals(0, reviewPosts.get());
+        assertEquals(0, aiRequests.get());
+        assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
+        assertEquals(ledger, java.nio.file.Files.readString(file.toPath()));
     }
 }

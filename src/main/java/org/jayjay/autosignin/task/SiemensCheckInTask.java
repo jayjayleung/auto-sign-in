@@ -665,7 +665,8 @@ public class SiemensCheckInTask extends CheckInTask {
         if (tasks == null) {
             // 拿不到任务列表时不能当成「全部完成」，也不能写当天标记，留给下次重试。
             System.out.println("[西门子] 拿不到每日任务列表，跳过本次每日任务");
-            addMessage("读取任务列表失败，稍后会重试");
+            markPartial();
+            addMessage("读取任务列表失败，未执行每日任务");
             return;
         }
         List<String> pending = pendingDailyTasks(tasks);
@@ -682,6 +683,7 @@ public class SiemensCheckInTask extends CheckInTask {
         String questionId = null;
         String aborted = null;
         for (String code : pending) {
+            requireRunning();
             lastTaskFailed = false;
             lastTaskSkipped = false;
             lastTaskNoTarget = false;
@@ -693,6 +695,7 @@ public class SiemensCheckInTask extends CheckInTask {
                 lastTaskFailed = true;
             }
             if (lastTaskFailed) {
+                markPartial();
                 consecutiveFailures++;
                 if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
                     System.out.println("[西门子] 连续失败 " + consecutiveFailures + " 次，停止剩余任务，避免触发风控");
@@ -917,6 +920,7 @@ public class SiemensCheckInTask extends CheckInTask {
         JSONObject tasks = readTasks();
         if (tasks == null) {
             // 读不到就只报告本次执行结果，不能编造成「已全部完成」。
+            markPartial();
             String text = aborted != null ? aborted : "任务跑完了，但读取任务列表失败";
             if (!handled.isEmpty()) {
                 text = text + "（本次处理了 " + handled.size() + " 项）";
@@ -1577,10 +1581,12 @@ public class SiemensCheckInTask extends CheckInTask {
     }
 
     HttpResult post(String url, String body, Map<String, String> headers) {
+        requireRunning();
         return wrap(http.post(url, body, headers));
     }
 
     HttpResult post(String url, String body, String contentType, Map<String, String> headers, int timeoutMillis) {
+        requireRunning();
         return wrap(http.post(url, body, contentType, headers, timeoutMillis));
     }
 

@@ -6,6 +6,9 @@ import cn.hutool.json.JSONUtil;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.jayjay.autosignin.entity.MessageBlock;
+import org.jayjay.autosignin.entity.SiteResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -646,6 +649,7 @@ public class SiemensCheckInTaskTest {
             assertFalse(b + " 昨天刚评过，不应连续两天评", pipeline.siblingCommentAllowed(b));
         } finally {
             java.nio.file.Files.deleteIfExists(file);
+            java.nio.file.Files.deleteIfExists(file.resolveSibling(file.getFileName() + ".lock"));
             java.nio.file.Files.deleteIfExists(dir);
         }
     }
@@ -686,6 +690,7 @@ public class SiemensCheckInTaskTest {
             assertEquals("", pipeline.answerText("999999", "1"));
         } finally {
             java.nio.file.Files.deleteIfExists(file);
+            java.nio.file.Files.deleteIfExists(file.resolveSibling(file.getFileName() + ".lock"));
             java.nio.file.Files.deleteIfExists(dir);
         }
     }
@@ -824,6 +829,7 @@ public class SiemensCheckInTaskTest {
             assertEquals("昨天的兄弟问题", picked[2]);
         } finally {
             java.nio.file.Files.deleteIfExists(file);
+            java.nio.file.Files.deleteIfExists(file.resolveSibling(file.getFileName() + ".lock"));
             java.nio.file.Files.deleteIfExists(dir);
         }
     }
@@ -855,6 +861,7 @@ public class SiemensCheckInTaskTest {
             assertEquals("201", second[0]);
         } finally {
             java.nio.file.Files.deleteIfExists(file);
+            java.nio.file.Files.deleteIfExists(file.resolveSibling(file.getFileName() + ".lock"));
             java.nio.file.Files.deleteIfExists(dir);
         }
     }
@@ -1247,6 +1254,7 @@ public class SiemensCheckInTaskTest {
         try {
             task.run();
             String text = plainText(task);
+            assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
             // 故事帖被站点拒绝时不能报「已全部完成」，必须照实列出未完成。
             assertTrue("应报未完成，实际：" + text, text.contains("还有 1 项未完成：论坛发故事帖"));
             assertFalse("不能报已全部完成，实际：" + text, text.contains("全部完成"));
@@ -1264,6 +1272,7 @@ public class SiemensCheckInTaskTest {
         try {
             task.run();
             String text = plainText(task);
+            assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
             // 拿不到任务列表时既不能报「已全部完成」，也不能写当天标记。
             assertFalse("不能报已全部完成，实际：" + text, text.contains("全部完成"));
             assertTrue("应说明读取失败，实际：" + text, text.contains("读取任务列表失败"));
@@ -1850,5 +1859,61 @@ public class SiemensCheckInTaskTest {
     public void 没有列表字段时返回null() {
         assertNull(SiemensAnswerActions.questionList(JSONUtil.parseObj("{}")));
         assertNull(SiemensAnswerActions.questionList(null));
+    }
+
+    @Test
+    public void interleavedWritersPreserveBothQuestionsAndComment() throws Exception {
+        Path dir = Files.createTempDirectory("pipeline-interleaved");
+        Path file = dir.resolve(SiemensPipeline.FILE_NAME);
+        try {
+            SiemensPipeline a = new SiemensPipeline(null, file);
+            SiemensPipeline b = new SiemensPipeline(null, file);
+            a.recordQuestion("A", "1", "c", "x", "y");
+            a.siblingCommentAllowed("A");
+            b.recordQuestion("B", "2", "c", "q", "r");
+            a.markSiblingComment("A");
+            JSONObject saved = JSONUtil.parseObj(Files.readString(file));
+            assertEquals(2, saved.getJSONArray("rounds").size());
+            assertTrue(saved.getJSONObject("siblingComments").containsKey("A"));
+            for (String invalid : List.of("", "{\"rounds\":{}}", "bad")) {
+                Files.writeString(file, invalid);
+                org.junit.Assert.assertThrows(IllegalStateException.class, () -> b.markSiblingComment("B"));
+                assertEquals(invalid, Files.readString(file));
+            }
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(dir.resolve(SiemensPipeline.FILE_NAME + ".lock"));
+            Files.deleteIfExists(dir);
+        }
+    }
+
+    @Test
+    public void onlyOneSiblingCanClaimAQuestion() throws Exception {
+        Path dir = Files.createTempDirectory("pipeline-claim");
+        Path file = dir.resolve(SiemensPipeline.FILE_NAME);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            new SiemensPipeline(null, file).recordQuestion("A", "1", "c", "x", "y");
+            java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(2);
+            List<java.util.concurrent.Future<String[]>> results = new java.util.ArrayList<>();
+            for (String uid : List.of("B", "C")) {
+                results.add(pool.submit(() -> {
+                    start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    return new SiemensPipeline(null, file).nextQuestionToAnswer(uid);
+                }));
+            }
+            int claimed = 0;
+            for (var result : results) {
+                if (result.get(5, java.util.concurrent.TimeUnit.SECONDS) != null) {
+                    claimed++;
+                }
+            }
+            assertEquals(1, claimed);
+        } finally {
+            pool.shutdownNow();
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(dir.resolve(SiemensPipeline.FILE_NAME + ".lock"));
+            Files.deleteIfExists(dir);
+        }
     }
 }

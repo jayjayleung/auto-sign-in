@@ -352,6 +352,7 @@ final class WatchaBrowserTransport implements AutoCloseable {
             return null;
         }
         Page shotPage = null;
+        boolean keepScreenshot = false;
         long started = System.currentTimeMillis();
         try {
             shotPage = browser.newPage();
@@ -384,12 +385,17 @@ final class WatchaBrowserTransport implements AutoCloseable {
             if (summary.isEmpty()) {
                 return null;
             }
-            return new TrialCapture(new WatchaTrialProbe.Record(true, 200, millis, summary, og, h1, title, null),
-                    shot, url.trim());
+            TrialCapture capture = new TrialCapture(
+                    new WatchaTrialProbe.Record(true, 200, millis, summary, og, h1, title, null), shot, url.trim());
+            keepScreenshot = shot != null;
+            return capture;
         } catch (Exception e) {
             System.out.println("[观猹] 试用采集失败：" + StrUtil.maxLength(e.getMessage(), 120));
             return null;
         } finally {
+            if (!keepScreenshot && screenshotTarget != null && screenshotTarget.isFile() && !screenshotTarget.delete()) {
+                System.out.println("[观猹] 临时截图清理失败");
+            }
             if (shotPage != null) {
                 try {
                     shotPage.close();

@@ -359,4 +359,10 @@ public class StateStoreTest {
         lock.release();
         lock.release();
     }
+
+    @Test
+    public void invalidLockDirectoryStopsRun() throws Exception {
+        Path notADirectory = folder.newFile("broken").toPath();
+        org.junit.Assert.assertThrows(IllegalStateException.class, () -> StateStore.of(notADirectory).tryLock());
+    }
 }

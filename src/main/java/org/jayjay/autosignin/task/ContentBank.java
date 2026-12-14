@@ -361,7 +361,7 @@ final class ContentBank {
      */
     private List<String[]> generateOnce(String model, String prompt, int timeoutMillis) {
         List<String[]> result = new ArrayList<>();
-        String content = aiClient.completeOrNull(null, prompt, model, maxTokens(),
+        String content = aiClient.completeOrNull(null, prompt, model, 0,
                 timeoutMillis, "西门子");
         if (StrUtil.isBlank(content)) {
             return result;
@@ -462,22 +462,6 @@ final class ContentBank {
 
     private String env(String key) {
         return task == null || task.environment() == null ? null : task.environment().get(key);
-    }
-
-    /** 生成用的 token 上限，可用 AI_MAX_TOKENS 覆盖；默认 8000 适配推理模型。 */
-    private int maxTokens() {
-        String configured = env("AI_MAX_TOKENS");
-        if (StrUtil.isNotBlank(configured)) {
-            try {
-                int value = Integer.parseInt(configured.trim());
-                if (value > 0) {
-                    return value;
-                }
-            } catch (NumberFormatException ignored) {
-                // 填错就用默认值。
-            }
-        }
-        return 8000;
     }
 
     // ==================== 存取 ====================

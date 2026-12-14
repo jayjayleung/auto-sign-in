@@ -45,6 +45,9 @@ public class YongHoneCheckInTaskTest {
     @Test
     public void treatsMissingThreadListAsNotReady() {
         assertFalse(YongHoneCheckInTask.threadListReady("<title>提示信息</title>"));
+        assertFalse(YongHoneCheckInTask.threadListReady("<div class='nex_Mythreads_Tuiys'></div>"));
+        assertFalse(YongHoneCheckInTask.threadListReady(
+                "<div class='nex_forum_lists'><a class='xst'>签到</a></div>"));
         assertEquals(Collections.emptySet(), YongHoneCheckInTask.postedTitlesOn("", TODAY));
     }
 
@@ -125,5 +128,19 @@ public class YongHoneCheckInTaskTest {
         assertNull(YongHoneCheckInTask.loginPointsBase("OPK6_a963_sid=abc; path=/"));
         assertNull(YongHoneCheckInTask.loginPointsBase(""));
         assertNull(YongHoneCheckInTask.loginPointsBase(null));
+    }
+
+    @Test
+    public void neverPublishesWhenDailyPostHistoryIsUnknown() {
+        YongHoneCheckInTask task = new YongHoneCheckInTask(org.jayjay.autosignin.config.Options.empty()) {
+            @Override
+            public void publishPost(com.ruiyun.jvppeteer.api.core.Browser browser, String title,
+                                    String content, String comment, int count) {
+                org.junit.Assert.fail("未知或已发帖时不应发布");
+            }
+        };
+        task.publishUnlessPosted(null, Collections.singleton("签到"), "签到", "签到", "签到", 1);
+        task.publishUnlessPosted(null, null, "签到", "签到", "签到", 1);
+        assertEquals(org.jayjay.autosignin.entity.SiteResult.PARTIAL, task.getNotificationSection().getResult());
     }
 }

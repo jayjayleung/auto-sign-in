@@ -158,4 +158,32 @@ public class NotificationSenderTest {
         assertFalse("令牌不能出现在日志里", log.contains("SCT-secret-123"));
         assertTrue("过短的值不参与打码，报错原文要能看懂", log.contains("ConnectException"));
     }
+
+    @Test(timeout = 3000)
+    public void stalledMailStillAllowsHttpsPush() {
+        assertEquals("https://www.pushplus.plus/send", NotificationSender.PUSH_PLUS_URL);
+        List<String> delivered = new ArrayList<>();
+        NotificationSender sender = new NotificationSender(org.jayjay.autosignin.config.Options.empty(), 150) {
+            @Override
+            public void sendEmail(List<NotificationSection> sections, String title) {
+                try {
+                    Thread.sleep(10_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            @Override
+            public void sendPushPlus(List<NotificationSection> sections, String title) {
+                delivered.add("push");
+            }
+
+            @Override
+            public void sendServerChan(List<NotificationSection> sections, String title) {
+                delivered.add("server");
+            }
+        };
+        sender.send(List.of(new NotificationSection("签到", List.of(MessageBlock.text("成功")))));
+        assertEquals(List.of("push", "server"), delivered);
+    }
 }

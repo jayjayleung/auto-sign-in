@@ -3,7 +3,6 @@ package org.jayjay.autosignin.state;
 import cn.hutool.core.util.StrUtil;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -179,25 +178,30 @@ public final class StateStore {
         if (file == null || text == null) {
             return null;
         }
+        Path temp = null;
         try {
-            Path parent = file.getParent();
+            Path parent = file.toAbsolutePath().getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
-            Path temp = file.resolveSibling(file.getFileName() + ".tmp");
+            temp = Files.createTempFile(parent, file.getFileName() + ".", ".tmp");
             Files.write(temp, text.getBytes(StandardCharsets.UTF_8),
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-            try {
-                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                // 跨文件系统或某些挂载点不支持原子改名，退回普通改名。
-                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
-            }
+            // 不支持原子替换时保留旧文件，调用方可据写入失败暂停发布。
+            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             return file;
         } catch (Exception e) {
             System.out.println("[状态] 写入失败 " + file.getFileName() + "：" + StrUtil.maxLength(
                     String.valueOf(e.getMessage()), 120));
             return null;
+        } finally {
+            if (temp != null) {
+                try {
+                    Files.deleteIfExists(temp);
+                } catch (java.io.IOException e) {
+                    System.out.println("[状态] 临时文件清理失败 " + file.getFileName());
+                }
+            }
         }
     }
 
@@ -307,9 +311,10 @@ public final class StateStore {
         if (file == null) {
             return RunLock.notNeeded();
         }
+        java.nio.channels.FileChannel channel = null;
         try {
             Files.createDirectories(root);
-            java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
+            channel = java.nio.channels.FileChannel.open(
                     file, java.nio.file.StandardOpenOption.CREATE,
                     java.nio.file.StandardOpenOption.WRITE);
             java.nio.channels.FileLock lock;
@@ -331,10 +336,14 @@ public final class StateStore {
             channel.force(true);
             return RunLock.acquired(channel, lock, file);
         } catch (Exception e) {
-            // 锁文件打不开（权限、只读文件系统）时不该阻止整轮运行：
-            // 互斥是「更好」，不是「必须有」。如实打日志后继续。
-            System.out.println("[运行锁] 无法建立互斥（" + e.getMessage() + "），本轮继续运行");
-            return RunLock.notNeeded();
+            if (channel != null) {
+                try {
+                    channel.close();
+                } catch (java.io.IOException closeError) {
+                    e.addSuppressed(closeError);
+                }
+            }
+            throw new IllegalStateException("无法建立运行锁，停止本轮执行", e);
         }
     }
 
@@ -406,6 +415,21 @@ public final class StateStore {
             } catch (Exception ignored) {
                 // 同上。
             }
+        }
+    }
+
+    /** 同 JVM 的 FileLock 竞争会抛异常。先串行化短事务，再用独立锁文件协调不同进程。 */
+    public static synchronized <T> T withFileLock(Path target, java.util.function.Supplier<T> action) {
+        Path lockFile = target.toAbsolutePath().resolveSibling(target.getFileName() + ".lock");
+        try {
+            Files.createDirectories(lockFile.getParent());
+            try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
+                    lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                 java.nio.channels.FileLock ignored = channel.lock()) {
+                return action.get();
+            }
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("共享状态无法加锁 " + target.getFileName(), e);
         }
     }
 }

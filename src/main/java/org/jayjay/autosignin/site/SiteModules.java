@@ -1,12 +1,14 @@
 package org.jayjay.autosignin.site;
 
 import org.jayjay.autosignin.config.OptionSpec;
+import org.jayjay.autosignin.config.Options;
 import org.jayjay.autosignin.entity.SiteResult;
 import org.jayjay.autosignin.state.StatusWriter;
 import org.jayjay.autosignin.task.CheckInTask;
 import org.jayjay.autosignin.task.MoDbCheckInTask;
 import org.jayjay.autosignin.task.TiDbCheckInTask;
 import org.jayjay.autosignin.task.WatchaCheckInTask;
+import org.jayjay.autosignin.task.WatchaState;
 import org.jayjay.autosignin.task.YongHoneCheckInTask;
 import org.jayjay.autosignin.task.YunqiaoCheckInTask;
 
@@ -192,7 +194,8 @@ public final class SiteModules {
 
         @Override
         public void publishStatus(Path stateDir, Path sharedDir, SiteResult result) {
-            StatusWriter.write(stateDir, WatchaStatus.build(stateDir, result));
+            StatusWriter.write(stateDir, WatchaStatus.build(new WatchaState(
+                    stateDir, Options.fromEnvironment().asMap()), result));
         }
     }
 
@@ -225,7 +228,7 @@ public final class SiteModules {
 
         @Override
         public void publishStatus(Path stateDir, Path sharedDir, SiteResult result) {
-            StatusWriter.write(stateDir, SiemensStatus.build(stateDir, sharedDir, result));
+            SiemensStatus.publish(stateDir, sharedDir, result);
         }
     }
 }

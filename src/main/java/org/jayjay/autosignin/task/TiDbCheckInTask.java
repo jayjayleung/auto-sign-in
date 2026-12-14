@@ -168,8 +168,21 @@ public class TiDbCheckInTask extends CheckInTask {
                 System.out.println("[TiDB] 签到任务结束");
                 return;
             }
-            addMessage("签到结果：", detail);
             JSONObject data = checkInBody == null ? null : checkInBody.getJSONObject("data");
+            String message = StrUtil.trimToEmpty(detail);
+            boolean already = message.contains("今日已签到") || message.contains("今天已签到")
+                    || message.contains("今天已经签到") || message.contains("今日已经签到")
+                    || "已签到".equals(message);
+            boolean success = "签到成功".equals(message) || "成功".equals(message)
+                    || (message.isEmpty() && data != null && data.getInt("points") != null);
+            if ((!checkInRes.isOk() && !(already && (checkInRes.getStatus() == 400 || checkInRes.getStatus() == 409)))
+                    || (!success && !already)) {
+                markFailed();
+                addMessage("签到失败：HTTP " + checkInRes.getStatus() + "，"
+                        + StrUtil.maxLength(StrUtil.blankToDefault(message, "无有效签到结果"), 120));
+                return;
+            }
+            addMessage("签到结果：", StrUtil.blankToDefault(detail, "签到成功"));
             if (data != null && data.containsKey("points")) {
                 MessageLine points = new MessageLine()
                         .append("本次获得 ", data.getStr("points"), " 积分");

@@ -54,34 +54,38 @@ final class WatchaReviewLedger {
     private boolean unreadable;
     /** 本次对账里被站点折叠的条数，供通知区分「折叠」与「查不到」。 */
     private int lastFolded;
+    private JSONObject pending;
 
     static WatchaReviewLedger load(File file) {
+        return load(file, file);
+    }
+
+    static WatchaReviewLedger load(File file, File destination) {
         WatchaReviewLedger ledger = new WatchaReviewLedger();
-        if (file == null || !file.isFile()) {
+        if (file == null || WatchaState.missing(file.toPath())) {
             return ledger;
         }
         try {
-            JSONObject json = JSONUtil.parseObj(StateStore.readText(file.toPath()));
+            JSONObject json = WatchaState.ledgerData(file.toPath());
+            ledger.pending = json.getJSONObject("pending");
             ledger.strikes = json.getInt("strikes", 0);
-            ledger.pausedSince = parseDate(json.getStr("paused_since"));
-            JSONArray array = json.getJSONArray("published");
-            if (array != null) {
-                for (int index = 0; index < array.size(); index++) {
-                    JSONObject item = array.getJSONObject(index);
-                    if (item == null) {
-                        continue;
-                    }
-                    ledger.published.add(new Entry(item.getLong("id", 0L), item.getInt("product_id", 0),
-                            StrUtil.nullToEmpty(item.getStr("created_at")), item.getBool("gone", false)));
-                }
+            if (json.containsKey("paused_since")) {
+                ledger.pausedSince = LocalDate.parse(json.getStr("paused_since"));
             }
+            JSONArray array = json.getJSONArray("published");
+            for (int index = 0; index < array.size(); index++) {
+                JSONObject item = array.getJSONObject(index);
+                ledger.published.add(new Entry(item.getLong("id"), item.getInt("product_id"),
+                        item.getStr("created_at"), item.getBool("gone", false)));
+            }
+
             // 老台账没有 paused_since：已经够阈值的按「今天刚开始停」处理，
             // 不写这一行的话，升级后的第一次判断会把过去的停写当成不存在而直接放行。
             // 必须当场落盘：published 为空时 reconcileLedger 会早 return，兜底值留在内存里
             // 永远写不进文件，看板每次读到缺字段又按「今天」重算一遍，照样是永久停写。
             if (ledger.pausedSince == null && ledger.strikes >= STRIKE_LIMIT) {
                 ledger.pausedSince = LocalDate.now(Clock.SHANGHAI);
-                ledger.save(file);
+                ledger.save(destination);
             }
         } catch (Exception e) {
             // 读不出来就当作已经熔断：按空台账处理等于把违规次数清零，安全阀会悄悄失效。
@@ -112,13 +116,57 @@ final class WatchaReviewLedger {
                 json.set("paused_since", pausedSince.toString());
             }
             // 走统一入口的原子写：进程在写入途中被终止时，原台账保持完整。
-            StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString());
+            if (pending != null) {
+                json.set("pending", pending);
+            }
+            if (StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString()) == null) {
+                throw new IllegalStateException("台账写入失败");
+            }
         } catch (Exception e) {
-            System.out.println("[观猹] 台账写入失败：" + StrUtil.maxLength(e.getMessage(), 100));
+            unreadable = true;
+            throw new IllegalStateException("台账写入失败，暂停发布", e);
         }
     }
 
+    /** 任务进度和个人列表可能同时延迟，用已经确认的提交拦住当天重跑。 */
+    boolean publishedOn(LocalDate day) {
+        for (Entry entry : published) {
+            if (java.time.Instant.parse(entry.createdAt).atZone(Clock.SHANGHAI).toLocalDate().equals(day)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int pendingProduct() {
+        return pending == null ? 0 : pending.getInt("product_id");
+    }
+
+    void beginSubmission(int productId, File file) {
+        if (unreadable || pending != null) {
+            throw new IllegalStateException("台账不可用或还有待核对的猹评");
+        }
+        pending = JSONUtil.createObj().set("product_id", productId)
+                .set("created_at", java.time.Instant.now().toString());
+        save(file);
+    }
+
+    void finishSubmission(long reviewId, File file) {
+        record(reviewId, pendingProduct(), pending.getStr("created_at"));
+        clearPending(file);
+    }
+
+    void clearPending(File file) {
+        pending = null;
+        save(file);
+    }
+
     void record(long reviewId, int productId, String createdAt) {
+        for (Entry entry : published) {
+            if (entry.id == reviewId) {
+                return;
+            }
+        }
         published.add(new Entry(reviewId, productId, createdAt, false));
     }
 
@@ -178,7 +226,8 @@ final class WatchaReviewLedger {
             System.out.println("[观猹] 对账存疑：台账里 " + checked + " 条待核对猹评一条都没查到，"
                     + "更像是接口异常而不是全被删除；本次不计违规");
             return 0;
-        }        suspect = false;
+        }
+        suspect = false;
         for (Entry entry : published) {
             if (entry.gone || aliveIds.contains(entry.id) || !withinWindow(entry.createdAt)) {
                 continue;
@@ -215,7 +264,7 @@ final class WatchaReviewLedger {
      */
     boolean paused(LocalDate today) {
         if (unreadable) {
-            // 台账坏了没法判断停写期是否结束，只能按停写处理，等人删文件。
+            // 台账坏了没法判断停写期是否结束，只能按停写处理，等待人工恢复。
             return true;
         }
         if (pausedSince == null) {
@@ -306,19 +355,6 @@ final class WatchaReviewLedger {
             return instant.plusSeconds(GRACE_HOURS * 3600L).isBefore(java.time.Instant.now());
         } catch (Exception e) {
             return true;
-        }
-    }
-
-    /** 解析 paused_since；空值或格式不对返回 null（不因为字段写坏就放开停写，由调用方兜底）。 */
-    private static LocalDate parseDate(String text) {
-        if (StrUtil.isBlank(text)) {
-            return null;
-        }
-        try {
-            return LocalDate.parse(text.trim());
-        } catch (java.time.format.DateTimeParseException e) {
-            System.out.println("[观猹] 台账里的 paused_since 无法解析：" + StrUtil.maxLength(text, 40));
-            return null;
         }
     }
 

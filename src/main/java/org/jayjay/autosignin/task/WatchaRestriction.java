@@ -91,15 +91,18 @@ public final class WatchaRestriction {
     /** 从文件读；文件不存在返回空记录（没有处罚）。 */
     public static WatchaRestriction read(File file) {
         WatchaRestriction restriction = new WatchaRestriction();
-        if (file == null || !file.isFile()) {
+        if (file == null || WatchaState.missing(file.toPath())) {
             return restriction;
         }
         try {
-            JSONObject json = JSONUtil.parseObj(StateStore.readText(file.toPath()));
+            JSONObject json = WatchaState.read(file.toPath());
             restriction.kind = StrUtil.blankToDefault(json.getStr("kind"), KIND_MUTED);
             restriction.reason = StrUtil.nullToEmpty(json.getStr("reason"));
             restriction.since = parseInstant(json.getStr("since"));
             restriction.until = parseInstant(json.getStr("until"));
+            if (restriction.since == null || (json.containsKey("until") && restriction.until == null)) {
+                throw new IllegalArgumentException("缺少有效的停写时间");
+            }
             JSONArray array = json.getJSONArray("history");
             if (array != null) {
                 for (int index = 0; index < array.size(); index++) {
@@ -185,7 +188,9 @@ public final class WatchaRestriction {
                     .set("reason", item.reason));
         }
         json.set("history", array);
-        StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString());
+        if (StateStore.of(file.toPath().getParent()).writeAtomic(file.toPath(), json.toString()) == null) {
+            throw new IllegalStateException("观猹停写记录保存失败");
+        }
     }
 
     /**
@@ -254,6 +259,14 @@ public final class WatchaRestriction {
         Instant at = now == null ? Instant.now() : now;
         return since.atZone(Clock.SHANGHAI).toLocalDate()
                 .equals(at.atZone(Clock.SHANGHAI).toLocalDate());
+    }
+
+    public Instant since() {
+        return since;
+    }
+
+    public Instant until() {
+        return until;
     }
 
     public String kind() {

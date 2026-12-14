@@ -205,7 +205,7 @@ public class YongHoneCheckInTask extends CheckInTask {
 //                System.out.println("进入打卡页面");
                     Thread.sleep(1000);
                 } else {
-                    System.out.println("[永洪] 登录失败，未获取会话 Cookie");
+                    throw new IllegalStateException("登录失败，未获取会话 Cookie");
                 }
                 Page cj = browser.newPage();
 
@@ -405,7 +405,7 @@ public class YongHoneCheckInTask extends CheckInTask {
 
     private Set<String> postedToday(Browser browser, String uid) {
         if (StrUtil.isBlank(uid)) {
-            return Collections.emptySet();
+            return null;
         }
         try {
             Page mine = browser.newPage();
@@ -414,32 +414,45 @@ public class YongHoneCheckInTask extends CheckInTask {
             Thread.sleep(5000);
             String html = mine.content();
             if (!threadListReady(html)) {
-                System.out.println("[永洪] 未能确认今日是否已发帖，继续发布");
-                addMessage("未能确认今日是否已发帖，继续发布");
-                return Collections.emptySet();
+                return null;
             }
             Set<String> posted = postedTitlesOn(html, LocalDate.now(Clock.SHANGHAI));
             System.out.println("[永洪] 今日已发帖：" + (posted.isEmpty() ? "无" : String.join("、", posted)));
             return posted;
         } catch (Exception e) {
             e.printStackTrace();
-            System.out.println("[永洪] 未能确认今日是否已发帖，继续发布");
-            addMessage("未能确认今日是否已发帖，继续发布");
-            return Collections.emptySet();
+            return null;
         }
     }
 
-    private void publishUnlessPosted(Browser browser, Set<String> postedToday, String title, String content, String comment, int commentNum) {
+    void publishUnlessPosted(Browser browser, Set<String> postedToday, String title, String content, String comment, int commentNum) {
+        if (postedToday == null) {
+            markPartial();
+            addMessage("无法确认今天是否已发帖，为避免重复已跳过");
+            return;
+        }
         if (postedToday.contains(title)) {
             System.out.println("[永洪] " + title + "帖今天已发布，跳过");
             addMessage(title, "帖今天已发布，跳过");
             return;
         }
+        requireRunning();
         publishPost(browser, title, content, comment, commentNum);
     }
 
     static boolean threadListReady(String html) {
-        return html != null && (html.contains("nex_forum_lists") || html.contains("nex_Mythreads_Tuiys"));
+        if (StrUtil.isBlank(html)) {
+            return false;
+        }
+        Elements cards = Jsoup.parse(html).select("div.nex_forum_lists");
+        for (Element card : cards) {
+            String title = card.select("a.xst").text().trim();
+            boolean relevant = "签到".equals(title) || "上班卡".equals(title);
+            if (title.isEmpty() || (relevant && postDate(card, LocalDate.now(Clock.SHANGHAI)) == null)) {
+                return false;
+            }
+        }
+        return !cards.isEmpty();
     }
 
     /**
@@ -467,26 +480,22 @@ public class YongHoneCheckInTask extends CheckInTask {
             if (!"签到".equals(title) && !"上班卡".equals(title)) {
                 continue;
             }
-            if (postedOn(card, day)) {
+            if (day.equals(postDate(card, day))) {
                 titles.add(title);
             }
         }
         return titles;
     }
 
-    private static boolean postedOn(Element card, LocalDate day) {
+    private static LocalDate postDate(Element card, LocalDate day) {
         Element dateNode = card.selectFirst("dd.nex_forumn_post_dateline");
         if (dateNode == null) {
-            return false;
+            return null;
         }
         Element span = dateNode.selectFirst("span[title]");
         String raw = span != null && StrUtil.isNotBlank(span.attr("title")) ? span.attr("title") : dateNode.text();
-        return sameDay(raw, day);
-    }
-
-    private static boolean sameDay(String raw, LocalDate day) {
         if (StrUtil.isBlank(raw)) {
-            return false;
+            return null;
         }
         String text = raw.trim();
         Matcher matcher = POST_DATE.matcher(text);
@@ -496,12 +505,12 @@ public class YongHoneCheckInTask extends CheckInTask {
                         Integer.parseInt(matcher.group(1)),
                         Integer.parseInt(matcher.group(2)),
                         Integer.parseInt(matcher.group(3))
-                ).equals(day);
+                );
             } catch (DateTimeException e) {
-                return false;
+                return null;
             }
         }
-        return text.startsWith("今天");
+        return text.startsWith("今天") ? day : null;
     }
 
     /**
@@ -581,6 +590,7 @@ public class YongHoneCheckInTask extends CheckInTask {
                 System.out.println("[永洪] " + title + "帖发布成功");
             } else {
                 System.out.println("[永洪] " + title + "帖发布结果未确认");
+                markPartial();
                 addMessage(title, "帖发布结果未确认，请查看日志");
             }
         } catch (Exception e) {

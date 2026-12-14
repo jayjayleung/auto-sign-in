@@ -2,6 +2,7 @@ package org.jayjay.autosignin.site;
 
 import org.jayjay.autosignin.entity.SiteResult;
 import org.jayjay.autosignin.state.SiteStatus;
+import org.jayjay.autosignin.state.StatusWriter;
 import org.jayjay.autosignin.util.Clock;
 import org.junit.Rule;
 import org.junit.Test;
@@ -330,7 +331,7 @@ public class SiteStatusBuildTest {
         // 两种情况可能同时存在（先警告、再被封）。页面上必须能分清「谁在停手」，
         // 否则解封后看到还在停写会以为站点没放行。
         Path dir = prepare();
-        writeWarning(dir, -3600, -60);
+        writeWarning(dir, -8 * 86400, -60);
         writeRestriction(dir, -3600, 86400);
 
         SiteStatus status = WatchaStatus.build(dir, SiteResult.RESTRICTED);
@@ -446,5 +447,43 @@ public class SiteStatusBuildTest {
             }
         }
         throw new AssertionError("找不到字段：" + cardTitle + "/" + label);
+    }
+
+    @Test
+    public void noonProbeUpdatesOnlyLockStatus() throws Exception {
+        Path dir = prepare();
+        Path file = StatusWriter.file(dir, "siemens");
+        Files.writeString(dir.resolve("siemens-signed-abc.txt"), StatusFiles.today());
+        for (SiteResult result : new SiteResult[]{SiteResult.OK, SiteResult.FAILED}) {
+            SiemensStatus.publish(dir, null, result);
+            SiteStatus before = SiteStatus.parse(Files.readString(file)).status();
+            writeLock(dir, "\"status\":\"locked\",\"checkedAt\":\"2026-11-28T12:00:00+08:00\"");
+            SiemensStatus.refreshLock(dir);
+            SiteStatus locked = SiteStatus.parse(Files.readString(file)).status();
+            assertEquals(before.updatedAt(), locked.updatedAt());
+            assertEquals(before.headline(), locked.headline());
+            assertEquals(SiteStatus.Level.BAD, locked.level());
+            assertTrue(locked.problems().contains("账号被站点锁定"));
+            assertTrue(locked.toJson().toString().contains("被站点锁定"));
+            writeLock(dir, "\"status\":\"unlocked\"");
+            SiemensStatus.refreshLock(dir);
+            SiteStatus after = SiteStatus.parse(Files.readString(file)).status();
+            assertEquals(before.updatedAt(), after.updatedAt());
+            assertEquals(before.problems(), after.problems());
+            assertEquals(before.cards().size(), after.cards().size());
+            assertEquals(result == SiteResult.OK ? SiteStatus.Level.OK : SiteStatus.Level.BAD, after.level());
+        }
+    }
+
+    @Test
+    public void invalidOrShortWarningCannotReleaseEarly() throws Exception {
+        Path dir = prepare();
+        writeWarning(dir, -3600, -60);
+        assertEquals("停写中", fieldOf(WatchaStatus.build(dir, SiteResult.OK), "站点警告", "状态").value());
+        Files.writeString(dir.resolve("watcha-warning.json"),
+                "{\"since\":\"2025-01-01T00:00:00Z\",\"until\":\"invalid\"}");
+        SiteStatus status = WatchaStatus.build(dir, SiteResult.OK);
+        assertEquals(SiteStatus.Level.BAD, status.level());
+        assertTrue(fieldOf(status, "站点警告", "状态").value().contains("读不出来"));
     }
 }

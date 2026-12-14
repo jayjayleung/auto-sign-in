@@ -74,7 +74,7 @@ public final class RunState {
 
     /** 跑完（或放弃等待）后清掉标记。失败同样只打日志。 */
     public static void markFinished(Path stateDir, Instant finishedAt) {
-        JSONObject json = new JSONObject();
+        JSONObject json = read(stateDir);
         json.set("running", false);
         json.set("finishedAt", iso(finishedAt));
         StateStore.of(stateDir).writeAtomic(file(stateDir), json.toString());

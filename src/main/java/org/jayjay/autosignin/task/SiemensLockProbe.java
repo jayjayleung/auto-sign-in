@@ -28,7 +28,7 @@ import java.util.Map;
  * <ul>
  *   <li>只发一个 GET，不提交、不签到、不改任何数据；</li>
  *   <li>用 state 里已保存的会话 Cookie，不重新登录，不触发密码接口风控；</li>
- *   <li>结果写进 {@code siemens-lock-<账号哈希>.json}，看板直接读这份文件。</li>
+ *   <li>结果写进 {@code siemens-lock-<账号哈希>.json}，同步更新看板快照。</li>
  * </ul>
  * 文件里只记账号哈希，不写账号明文；也不记录任何响应正文，避免把页面内容带进状态目录。
  * <p>
@@ -241,7 +241,9 @@ public final class SiemensLockProbe {
             return;
         }
         // 走统一入口：临时文件 + 原子改名，写到一半被 kill 也不会留下半截 JSON。
-        StateStore.of(file.getParent()).writeAtomic(file, json.toStringPretty());
+        if (StateStore.of(file.getParent()).writeAtomic(file, json.toStringPretty()) != null) {
+            org.jayjay.autosignin.site.SiemensStatus.refreshLock(file.getParent());
+        }
     }
 
     /**

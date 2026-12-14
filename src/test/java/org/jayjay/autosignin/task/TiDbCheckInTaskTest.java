@@ -9,6 +9,7 @@ import org.jayjay.autosignin.entity.SiteResult;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.jayjay.autosignin.entity.SiteResult;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -246,5 +247,25 @@ public class TiDbCheckInTaskTest {
         try (OutputStream output = exchange.getResponseBody()) {
             output.write(bytes);
         }
+    }
+
+    @Test
+    public void rejectsHttpAndBusinessErrorsButAcceptsAlreadyCheckedIn() {
+        for (int status : new int[]{429, 503, 200}) {
+            assertEquals(SiteResult.FAILED, checkInResponse(status, "{\"detail\":\"服务异常\"}"));
+        }
+        assertEquals(SiteResult.FAILED, checkInResponse(200, "{\"detail\":\"签到失败\",\"data\":{\"points\":2}}"));
+        assertEquals(SiteResult.FAILED, checkInResponse(503, "{\"detail\":\"今日已签到\"}"));
+        assertEquals(SiteResult.OK, checkInResponse(400, "{\"detail\":\"您今天已经签到了\"}"));
+        assertEquals(SiteResult.OK, checkInResponse(200, "{\"detail\":\"今日已签到\"}"));
+    }
+
+    private SiteResult checkInResponse(int status, String body) {
+        server.removeContext("/checkin");
+        server.createContext("/checkin", exchange -> json(exchange, status, body));
+        TiDbCheckInTask task = task(Map.of("TIDB_LOGIN_MODE", "cookie",
+                "TIDB_COOKIE", "csrftoken=csrf; ssid=ssid; uid=uid"));
+        task.run();
+        return task.getNotificationSection().getResult();
     }
 }

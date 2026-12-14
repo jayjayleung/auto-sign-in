@@ -150,4 +150,13 @@ public class RunStateTest {
         assertTrue(RunState.read(stateDir).isEmpty());
         assertNull(RunState.file(null));
     }
+
+    @Test
+    public void completedRunKeepsNextDaySchedule() throws Exception {
+        Path dir = folder.newFolder("scheduled").toPath();
+        Files.writeString(RunState.file(dir), state(true, at(9, 11), "11 9 * * *").toString());
+        RunState.markFinished(dir, at(9, 35));
+        assertEquals("missed", RunState.classify(RunState.read(dir), false, at(10, 30).plusSeconds(86400),
+                26, at(9, 35)));
+    }
 }

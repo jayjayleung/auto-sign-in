@@ -37,6 +37,18 @@ public abstract class CheckInTask {
      * 统计异常数只看这个字段，不再从中文文案里猜——文案可以随便改。
      */
     SiteResult result = SiteResult.OK;
+    /** 由主流程传入，同一个单调时钟截止时间覆盖整个站点。0 表示不限。 */
+    private long deadlineNanos;
+
+    protected long remainingMillis() {
+        return deadlineNanos == 0 ? Long.MAX_VALUE : Math.max(0, (deadlineNanos - System.nanoTime()) / 1_000_000L);
+    }
+
+    protected void requireRunning() {
+        if (Thread.currentThread().isInterrupted() || remainingMillis() == 0) {
+            throw new IllegalStateException("任务已取消或超过时间上限");
+        }
+    }
 
 
     public abstract CheckInTask run() throws IOException, InterruptedException;
@@ -124,7 +136,8 @@ public abstract class CheckInTask {
         try {
             Thread.sleep(time);
         } catch (InterruptedException e) {
-            throw new RuntimeException(e);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("任务已中断", e);
         }
     }
 

@@ -321,4 +321,27 @@ public class WatchaReviewLedgerTest {
         assertArrayEquals("不能用空台账覆盖掉坏文件，否则下次读到的就是正常的零违规", broken,
                 Files.readAllBytes(file.toPath()));
     }
+
+    @Test
+    public void refusesNonFilesAndMalformedButParseableState() throws Exception {
+        Path dir = Files.createTempDirectory("ledger-invalid");
+        assertTrue(WatchaReviewLedger.load(dir.toFile()).unreadable());
+        for (String text : new String[]{"{}", "{\"strikes\":\"bad\",\"published\":[]}",
+                "{\"strikes\":0,\"published\":[{}]}", "{\"strikes\":1,\"published\":[],\"paused_since\":\"bad\"}"}) {
+            File file = writeTemp(text);
+            assertTrue(WatchaReviewLedger.load(file).unreadable());
+            assertTrue(WatchaWarning.read(file).unreadable());
+            assertTrue(WatchaRestriction.read(file).unreadable());
+            assertEquals(text, Files.readString(file.toPath()));
+        }
+    }
+
+    @Test
+    public void failedJournalWriteBlocksSubmission() throws Exception {
+        Path nonDirectory = Files.createTempFile("invalid-dir", ".txt");
+        WatchaReviewLedger ledger = new WatchaReviewLedger();
+        org.junit.Assert.assertThrows(IllegalStateException.class,
+                () -> ledger.beginSubmission(7, nonDirectory.resolve("ledger").toFile()));
+        assertTrue(ledger.unreadable());
+    }
 }

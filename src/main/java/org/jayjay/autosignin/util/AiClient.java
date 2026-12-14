@@ -80,54 +80,59 @@ public class AiClient {
      * 兼容服务不认这个参数会返回 4xx，此时自动去掉参数重试一次，不退化成整体失败。
      */
     public String complete(String system, String user, boolean fallback, boolean jsonMode) {
-        try {
-            return chat(system, user, fallback, jsonMode);
-        } catch (IllegalStateException e) {
-            if (jsonMode && rejectsJsonMode(e.getMessage())) {
-                System.out.println("[AI] 服务不支持 response_format，回退到普通请求");
-                return chat(system, user, fallback, false);
-            }
-            throw e;
-        }
+        return chat(system, user, modelName(fallback), jsonMode, maxTokens, CHAT_TIMEOUT, true);
     }
 
-    private String chat(String system, String user, boolean fallback, boolean jsonMode) {
-        return chat(system, user, fallback, jsonMode, maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS);
-    }
-
-    private String chat(String system, String user, boolean fallback, boolean jsonMode, int budget) {
+    /** 两种入口共用一个截止时间。JSON 兼容重试和空截断重试各最多一次。 */
+    private String chat(String system, String user, String model, boolean jsonMode,
+                        int budget, int timeout, boolean useTemperature) {
+        long deadline = System.nanoTime() + timeout * 1_000_000L;
         JSONArray messages = new JSONArray();
-        messages.add(JSONUtil.createObj().set("role", "system").set("content", system));
+        if (StrUtil.isNotBlank(system)) {
+            messages.add(JSONUtil.createObj().set("role", "system").set("content", system));
+        }
         messages.add(JSONUtil.createObj().set("role", "user").set("content", user));
-        JSONObject payload = JSONUtil.createObj()
-                .set("model", modelName(fallback))
-                .set("temperature", 0.8)
-                .set("max_tokens", budget)
-                .set("messages", messages);
+        JSONObject payload = JSONUtil.createObj().set("model", model).set("messages", messages);
+        if (useTemperature) {
+            payload.set("temperature", 0.8);
+        }
         if (jsonMode) {
             payload.set("response_format", JSONUtil.createObj().set("type", "json_object"));
         }
-        JSONObject json = request(chatEndpoint(baseUrl), payload, CHAT_TIMEOUT);
-        JSONArray choices = json.getJSONArray("choices");
-        if (choices == null || choices.isEmpty()) {
-            throw new IllegalStateException("文案生成失败：服务没有返回文案");
-        }
-        JSONObject choice = choices.getJSONObject(0);
-        JSONObject message = choice.getJSONObject("message");
-        if (message == null || StrUtil.isBlank(message.getStr("content"))) {
-            String finish = choice.getStr("finish_reason");
-            if ("length".equals(finish) && budget < MAX_TOKEN_CEILING) {
-                // 思维链比预估的长时，正文会被挤成空串。翻倍再试一次，仍不够就如实报错。
-                int raised = Math.min(budget * 2, MAX_TOKEN_CEILING);
-                System.out.println("[AI] " + modelName(fallback) + " 输出被截断（max_tokens " + budget
-                        + "），提到 " + raised + " 重试");
-                return chat(system, user, fallback, jsonMode, raised);
+        boolean raised = false;
+        while (true) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0 || Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("文案生成已超时或取消");
             }
-            throw new IllegalStateException("length".equals(finish)
-                    ? "文案生成失败：输出被长度限制截断"
+            JSONObject json;
+            try {
+                json = request(chatEndpoint(baseUrl), payload.set("max_tokens", budget),
+                        (int) Math.max(1, left / 1_000_000L));
+            } catch (IllegalStateException e) {
+                if (!jsonMode || !rejectsJsonMode(e.getMessage())) {
+                    throw e;
+                }
+                jsonMode = false;
+                payload.remove("response_format");
+                continue;
+            }
+            JSONArray choices = json.getJSONArray("choices");
+            JSONObject choice = choices == null || choices.isEmpty() ? null : choices.getJSONObject(0);
+            JSONObject message = choice == null ? null : choice.getJSONObject("message");
+            String content = message == null ? null : message.getStr("content");
+            if (StrUtil.isNotBlank(content)) {
+                return content;
+            }
+            boolean truncated = choice != null && "length".equals(choice.getStr("finish_reason"));
+            if (truncated && !raised && budget < MAX_TOKEN_CEILING) {
+                budget = Math.min(budget * 2, MAX_TOKEN_CEILING);
+                raised = true;
+                continue;
+            }
+            throw new IllegalStateException(truncated ? "文案生成失败：输出被长度限制截断"
                     : "文案生成失败：服务没有返回文案");
         }
-        return message.getStr("content");
     }
 
     /**
@@ -162,64 +167,14 @@ public class AiClient {
         if (!isReady() || StrUtil.isBlank(model)) {
             return null;
         }
-        JSONArray messages = new JSONArray();
-        if (StrUtil.isNotBlank(system)) {
-            messages.add(JSONUtil.createObj().set("role", "system").set("content", system));
-        }
-        messages.add(JSONUtil.createObj().set("role", "user").set("content", user));
-        int budget = maxTokens > 0 ? maxTokens : (this.maxTokens > 0 ? this.maxTokens : DEFAULT_MAX_TOKENS);
+        int budget = maxTokens > 0 ? maxTokens : this.maxTokens;
         try {
-            while (true) {
-                JSONObject payload = JSONUtil.createObj()
-                        .set("model", model)
-                        .set("max_tokens", budget)
-                        .set("messages", messages);
-                JSONObject json = request(chatEndpoint(baseUrl), payload,
-                        timeout <= 0 ? CHAT_TIMEOUT : timeout);
-                String content = contentOfQuietly(json);
-                if (StrUtil.isNotBlank(content)) {
-                    return StrUtil.trim(content);
-                }
-                if (truncated(json) && budget < MAX_TOKEN_CEILING) {
-                    int raised = Math.min(budget * 2, MAX_TOKEN_CEILING);
-                    System.out.println("[AI] " + model + " 输出被截断（max_tokens " + budget
-                            + "），提到 " + raised + " 重试");
-                    budget = raised;
-                    continue;
-                }
-                // 到这一步才是真的失败：要么截断已到上限，要么服务没给正文。只打一次日志。
-                System.out.println("[AI] " + (truncated(json) ? "输出被长度限制截断" : "服务没有返回文案")
-                        + "（" + model + "）");
-                return null;
-            }
+            return StrUtil.trim(chat(system, user, model, false, budget,
+                    timeout <= 0 ? CHAT_TIMEOUT : timeout, false));
         } catch (RuntimeException e) {
-            // 超时、连接重置、服务返回错误都以异常形式上来。这里必须接住：
-            // 调用方要靠 null 走降级，不能让异常冒到任务主流程。
             System.out.println("[" + logTag + "] " + briefMessage(e) + "，继续降级");
             return null;
         }
-    }
-
-    /** 响应是否因长度限制被截断（正文为空但 finish_reason=length）。 */
-    private static boolean truncated(JSONObject json) {
-        JSONArray choices = json == null ? null : json.getJSONArray("choices");
-        if (choices == null || choices.isEmpty()) {
-            return false;
-        }
-        return "length".equals(choices.getJSONObject(0).getStr("finish_reason"));
-    }
-
-    /** 安静版取正文：不打日志，供需要自己决定何时报告失败的调用方使用。 */
-    private static String contentOfQuietly(JSONObject json) {
-        JSONArray choices = json == null ? null : json.getJSONArray("choices");
-        if (choices == null || choices.isEmpty()) {
-            return null;
-        }
-        JSONObject message = choices.getJSONObject(0).getJSONObject("message");
-        if (message == null || StrUtil.isBlank(message.getStr("content"))) {
-            return null;
-        }
-        return message.getStr("content");
     }
 
     /** 判断错误是否由 response_format 参数造成，只有这类错误才值得去掉参数重试。 */

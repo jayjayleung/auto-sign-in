@@ -1,6 +1,9 @@
 package org.jayjay.autosignin.site;
 
 import org.jayjay.autosignin.state.StateStore;
+import org.jayjay.autosignin.task.WatchaState;
+import org.jayjay.autosignin.task.WatchaRestriction;
+import org.jayjay.autosignin.task.WatchaWarning;
 import cn.hutool.core.codec.Base64;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
@@ -83,6 +86,11 @@ final class WatchaStatus {
     }
 
     static SiteStatus build(Path stateDir, SiteResult result) {
+        return build(new WatchaState(stateDir, null), result);
+    }
+
+    static SiteStatus build(WatchaState state, SiteResult result) {
+        Path stateDir = state.directory();
         SiteStatus.Builder builder = SiteStatus.builder("watcha")
                 .title("观猹签到")
                 .updatedAt(StatusFiles.now());
@@ -90,6 +98,8 @@ final class WatchaStatus {
         // 按配置关闭时不把「无会话」「无台账」算成提示：那些是没跑过的正常结果。
         boolean disabled = result == SiteResult.SKIPPED;
         boolean warn = false;
+        boolean muted = false;
+        boolean warned = false;
         boolean bad = false;
         List<SiteStatus.Card> cards = new ArrayList<SiteStatus.Card>();
 
@@ -121,12 +131,16 @@ final class WatchaStatus {
         cards.add(SiteStatus.Card.of("会话", sessionFields));
 
         // ===== 猹评台账 =====
-        Path ledger = stateDir == null ? null : stateDir.resolve(LEDGER_FILE);
+        Path ledger = state.safety(LEDGER_FILE);
         List<SiteStatus.Field> ledgerFields = new ArrayList<SiteStatus.Field>();
-        if (ledger != null && Files.isRegularFile(ledger)) {
+        if (!WatchaState.missing(ledger)) {
             try {
-                JSONObject data = JSONUtil.parseObj(
-                        StateStore.readText(ledger));
+                JSONObject data = WatchaState.ledgerData(ledger);
+                boolean pending = data.containsKey("pending");
+                if (pending) {
+                    bad = true;
+                    builder.problem("上次猹评提交待核对，已暂停发布");
+                }
                 int strikes = data.getInt("strikes", 0);
                 String pausedSince = data.getStr("paused_since");
                 JSONArray published = data.getJSONArray("published");
@@ -136,8 +150,8 @@ final class WatchaStatus {
                 ledgerFields.add(SiteStatus.Field.of("strikes", String.valueOf(strikes),
                         strikes > 0 ? (paused ? SiteStatus.Level.BAD : SiteStatus.Level.WARN)
                                 : SiteStatus.Level.OK));
-                ledgerFields.add(SiteStatus.Field.of("状态", paused ? "已停写" : "正常",
-                        paused ? SiteStatus.Level.BAD : SiteStatus.Level.OK));
+                ledgerFields.add(SiteStatus.Field.of("状态", pending ? "待核对" : paused ? "已停写" : "正常",
+                        pending || paused ? SiteStatus.Level.BAD : SiteStatus.Level.OK));
                 if (paused) {
                     bad = true;
                     String until = pausedUntil(strikes, pausedSince);
@@ -163,20 +177,22 @@ final class WatchaStatus {
         // ===== 站点处罚 =====
         // 与台账分开显示：台账是我们自己的推断（可能误判），这里是站点的明确判定（带解封时间）。
         // 两者同时存在时页面上要能分清「谁在停手」，否则会以为站点已经放行而实际还在禁言中。
-        Path restriction = stateDir == null ? null : stateDir.resolve(RESTRICTION_FILE);
-        if (restriction != null && Files.isRegularFile(restriction)) {
+        Path restriction = state.safety(RESTRICTION_FILE);
+        if (!WatchaState.missing(restriction)) {
             List<SiteStatus.Field> muteFields = new ArrayList<SiteStatus.Field>();
             try {
-                JSONObject data = JSONUtil.parseObj(StateStore.readText(restriction));
-                String until = StrUtil.nullToEmpty(data.getStr("until"));
-                String since = StrUtil.nullToEmpty(data.getStr("since"));
-                String reason = StrUtil.nullToEmpty(data.getStr("reason"));
-                String untilText = muteTime(until);
-                boolean active = muteActive(since, until);
+                WatchaRestriction record = WatchaRestriction.read(restriction.toFile());
+                if (record.unreadable()) {
+                    throw new IllegalArgumentException("停写记录不可读");
+                }
+                String reason = record.reason();
+                String untilText = record.until() == null ? "" : StatusFiles.time(record.until().toEpochMilli());
+                boolean active = record.active(Instant.now());
+                muted = active;
                 muteFields.add(SiteStatus.Field.of("状态", active ? "禁言中" : "已结束",
                         active ? SiteStatus.Level.WARN : SiteStatus.Level.OK));
                 muteFields.add(SiteStatus.Field.of("种类", "限期禁言"));
-                muteFields.add(SiteStatus.Field.of("记录于", muteTime(since)));
+                muteFields.add(SiteStatus.Field.of("记录于", StatusFiles.time(record.since().toEpochMilli())));
                 muteFields.add(SiteStatus.Field.of("解封时间",
                         StrUtil.isBlank(untilText) ? "站点未给出（24 小时后重试）" : untilText));
                 if (StrUtil.isNotBlank(reason)) {
@@ -201,20 +217,22 @@ final class WatchaStatus {
         // ===== 站点警告 =====
         // 既不是「已封禁」也不是「我们的推断」：站点已判定内容违规并折叠，给了一个整改窗口。
         // 期间写操作全停，所以必须在页面上和「正常」区分开，否则看到正常就会以为可以继续发。
-        Path warning = stateDir == null ? null : stateDir.resolve(WARNING_FILE);
-        if (warning != null && Files.isRegularFile(warning)) {
+        Path warning = state.safety(WARNING_FILE);
+        if (!WatchaState.missing(warning)) {
             List<SiteStatus.Field> warnFields = new ArrayList<SiteStatus.Field>();
             try {
-                JSONObject data = JSONUtil.parseObj(StateStore.readText(warning));
-                String since = StrUtil.nullToEmpty(data.getStr("since"));
-                String until = StrUtil.nullToEmpty(data.getStr("until"));
-                String reason = StrUtil.nullToEmpty(data.getStr("reason"));
-                boolean active = warnActive(since, until);
-                String untilText = muteTime(until);
+                WatchaWarning record = WatchaWarning.read(warning.toFile());
+                if (record.unreadable()) {
+                    throw new IllegalArgumentException("停写记录不可读");
+                }
+                String reason = record.reason();
+                String untilText = record.until() == null ? "" : StatusFiles.time(record.until().toEpochMilli());
+                boolean active = record.active(Instant.now());
+                warned = active;
                 warnFields.add(SiteStatus.Field.of("状态", active ? "停写中" : "已结束",
                         active ? SiteStatus.Level.WARN : SiteStatus.Level.OK));
                 warnFields.add(SiteStatus.Field.of("种类", "内容被判 AI 生成"));
-                warnFields.add(SiteStatus.Field.of("警告时间", muteTime(since)));
+                warnFields.add(SiteStatus.Field.of("警告时间", StatusFiles.time(record.since().toEpochMilli())));
                 warnFields.add(SiteStatus.Field.of("停写至", StrUtil.isBlank(untilText) ? "—" : untilText));
                 if (StrUtil.isNotBlank(reason)) {
                     warnFields.add(SiteStatus.Field.of("站点原文", reason));
@@ -263,92 +281,10 @@ final class WatchaStatus {
                 .headline(disabled ? "已按配置关闭"
                         : result == SiteResult.PARTIAL ? "部分未完成"
                         : bad ? "需要处理"
-                        : muteActiveNow(stateDir) ? "站点禁言中"
-                        : warnActiveNow(stateDir) ? "站点警告停写中"
+                        : muted ? "站点禁言中"
+                        : warned ? "站点警告停写中"
                         : warn ? "有提示" : "正常")
                 .build();
-    }
-
-    /** 现在是否处于站点警告的停写期；读不出来按「仍在停写」处理，与任务侧一致。 */
-    private static boolean warnActiveNow(Path stateDir) {
-        Path file = stateDir == null ? null : stateDir.resolve(WARNING_FILE);
-        if (file == null || !Files.isRegularFile(file)) {
-            return false;
-        }
-        try {
-            JSONObject data = JSONUtil.parseObj(StateStore.readText(file));
-            return warnActive(data.getStr("since"), data.getStr("until"));
-        } catch (Exception e) {
-            return true;
-        }
-    }
-
-    /** 现在是否处于站点处罚期；读不出来按「仍在处罚」处理，与任务侧一致。 */
-    private static boolean muteActiveNow(Path stateDir) {
-        Path file = stateDir == null ? null : stateDir.resolve(RESTRICTION_FILE);
-        if (file == null || !Files.isRegularFile(file)) {
-            return false;
-        }
-        try {
-            JSONObject data = JSONUtil.parseObj(StateStore.readText(file));
-            return muteActive(data.getStr("since"), data.getStr("until"));
-        } catch (Exception e) {
-            return true;
-        }
-    }
-
-    /**
-     * 处罚是否仍在生效。
-     * <p>
-     * 与任务侧 {@code WatchaRestriction.active} 保持同一判定：有解封时间就比解封时间，
-     * 没有就按记录时间 + 24 小时算，避免两边各算一遍得出不同结论。
-     */
-    static boolean muteActive(String since, String until) {
-        java.time.Instant start = parseMuteTime(since);
-        if (start == null) {
-            return false;
-        }
-        java.time.Instant end = parseMuteTime(until);
-        if (end == null) {
-            end = start.plus(java.time.Duration.ofHours(24));
-        }
-        return java.time.Instant.now().isBefore(end);
-    }
-
-    /** 处罚时间展示；空值或格式不对返回空串，不编日期。 */
-    static String muteTime(String text) {
-        java.time.Instant instant = parseMuteTime(text);
-        return instant == null ? "" : StatusFiles.time(instant.toEpochMilli());
-    }
-
-    /**
-     * 站的警告是否仍在停写期内。
-     * <p>
-     * 与任务侧 {@code WatchaWarning.active} 保持同一判定：都按文件里记的 until 比。
-     * 文件缺 until（手工改坏）时按「读不出来」处理，返回 true 保守停写。
-     */
-    static boolean warnActive(String since, String until) {
-        java.time.Instant end = parseMuteTime(until);
-        if (end == null) {
-            return !StrUtil.isBlank(since);
-        }
-        return java.time.Instant.now().isBefore(end);
-    }
-
-    private static java.time.Instant parseMuteTime(String text) {
-        if (StrUtil.isBlank(text)) {
-            return null;
-        }
-        try {
-            return java.time.OffsetDateTime.parse(text.trim()).toInstant();
-        } catch (Exception e) {
-            try {
-                return java.time.LocalDateTime.parse(text.trim())
-                        .atZone(org.jayjay.autosignin.util.Clock.SHANGHAI).toInstant();
-            } catch (Exception ignored) {
-                return null;
-            }
-        }
     }
 
     /**

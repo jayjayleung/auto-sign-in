@@ -34,6 +34,7 @@ public class AiClientTest {
     private volatile String searchBody;
     private volatile String chatBody;
     private volatile boolean chatRejectsJsonMode;
+    private volatile int chatDelayMs;
     /** 前 N 次聊天请求返回 finish_reason=length + 空正文，用来模拟思维链吃光输出。 */
     private final AtomicInteger chatTruncatedTimes = new AtomicInteger();
     /** 每次聊天请求实际带的 max_tokens，用来断言预算与重试放大。 */
@@ -82,6 +83,14 @@ public class AiClientTest {
             chatRequests.incrementAndGet();
             chatRequestBody.set(payload);
             chatBudgets.add(payload.getInt("max_tokens"));
+            if (chatDelayMs > 0) {
+                try {
+                    Thread.sleep(chatDelayMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            }
             exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
             if (chatRejectsJsonMode && payload.containsKey("response_format")) {
                 byte[] rejected = JSONUtil.createObj()
@@ -522,5 +531,22 @@ public class AiClientTest {
         }
         output.add(JSONUtil.createObj().set("type", "message").set("content", JSONUtil.createArray().put(text)));
         return JSONUtil.createObj().set("status", "completed").set("output", output);
+    }
+
+    @Test
+    public void smallBudgetGetsOnlyOneExpansionOnBothPaths() {
+        environment.put("AI_MAX_TOKENS", "2000");
+        chatTruncatedTimes.set(20);
+        assertThrows(IllegalStateException.class, () -> client().complete("s", "u", false, true));
+        assertNull(client().completeOrNull("s", "u", false, 0, 5000, "test"));
+        assertEquals(java.util.List.of(2000, 4000, 2000, 4000), chatBudgets);
+    }
+
+    @Test
+    public void truncationRetryUsesOnlyRemainingTime() {
+        chatTruncatedTimes.set(1);
+        chatDelayMs = 700;
+        assertNull(client().completeOrNull("s", "u", false, 0, 1100, "test"));
+        assertEquals(2, chatRequests.get());
     }
 }
