@@ -20,11 +20,20 @@ public class AiClient {
     /** 路由到推理模型时，200 字文案也可能超过 90 秒；定时任务无人等待，放宽到 180 秒。 */
     private static final int CHAT_TIMEOUT = 180000;
     private static final int SEARCH_TIMEOUT = 90000;
+    /**
+     * 输出上限。推理模型的思维链也算在 max_tokens 里，写 200 字短评实测要 1300 到 2500 个
+     * reasoning token；原来硬编码 3000 时正文经常被挤成空串，直接报「输出被长度限制截断」。
+     * 默认与 {@code ContentBank} 取同一个数量级，可用 AI_MAX_TOKENS 覆盖。
+     */
+    private static final int DEFAULT_MAX_TOKENS = 8000;
+    /** 截断重试的上限，避免异常配置把请求体堆成超大值。 */
+    private static final int MAX_TOKEN_CEILING = 16000;
 
     private final String baseUrl;
     private final String apiKey;
     private final String model;
     private final String fallbackModel;
+    private final int maxTokens;
     private final boolean nativeSearch;
     private final WebSearchClient webSearch;
 
@@ -38,6 +47,7 @@ public class AiClient {
         this.apiKey = value(environment, prefix + "AI_API_KEY");
         this.model = value(environment, prefix + "AI_MODEL");
         this.fallbackModel = value(environment, prefix + "AI_FALLBACK_MODEL");
+        this.maxTokens = intValue(value(environment, prefix + "AI_MAX_TOKENS"), DEFAULT_MAX_TOKENS);
         this.nativeSearch = "true".equalsIgnoreCase(value(environment, prefix + "AI_NATIVE_SEARCH"));
         this.webSearch = webSearch != null ? webSearch
                 : new WebSearchClient(value(environment, prefix + "AI_SEARCH_URL"));
@@ -82,13 +92,17 @@ public class AiClient {
     }
 
     private String chat(String system, String user, boolean fallback, boolean jsonMode) {
+        return chat(system, user, fallback, jsonMode, maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS);
+    }
+
+    private String chat(String system, String user, boolean fallback, boolean jsonMode, int budget) {
         JSONArray messages = new JSONArray();
         messages.add(JSONUtil.createObj().set("role", "system").set("content", system));
         messages.add(JSONUtil.createObj().set("role", "user").set("content", user));
         JSONObject payload = JSONUtil.createObj()
                 .set("model", modelName(fallback))
                 .set("temperature", 0.8)
-                .set("max_tokens", 3000)
+                .set("max_tokens", budget)
                 .set("messages", messages);
         if (jsonMode) {
             payload.set("response_format", JSONUtil.createObj().set("type", "json_object"));
@@ -102,6 +116,13 @@ public class AiClient {
         JSONObject message = choice.getJSONObject("message");
         if (message == null || StrUtil.isBlank(message.getStr("content"))) {
             String finish = choice.getStr("finish_reason");
+            if ("length".equals(finish) && budget < MAX_TOKEN_CEILING) {
+                // 思维链比预估的长时，正文会被挤成空串。翻倍再试一次，仍不够就如实报错。
+                int raised = Math.min(budget * 2, MAX_TOKEN_CEILING);
+                System.out.println("[AI] " + modelName(fallback) + " 输出被截断（max_tokens " + budget
+                        + "），提到 " + raised + " 重试");
+                return chat(system, user, fallback, jsonMode, raised);
+            }
             throw new IllegalStateException("length".equals(finish)
                     ? "文案生成失败：输出被长度限制截断"
                     : "文案生成失败：服务没有返回文案");
@@ -376,6 +397,19 @@ public class AiClient {
             return "";
         }
         return StrUtil.nullToEmpty(environment.get(key)).trim();
+    }
+
+    /** 整数配置项：没配或填错都退回默认值，不让一个笔误把整轮任务打挂。 */
+    private static int intValue(String raw, int fallback) {
+        if (StrUtil.isBlank(raw)) {
+            return fallback;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            return parsed > 0 ? parsed : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     private static String trimMessage(String message) {

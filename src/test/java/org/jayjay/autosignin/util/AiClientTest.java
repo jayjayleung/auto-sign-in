@@ -34,6 +34,11 @@ public class AiClientTest {
     private volatile String searchBody;
     private volatile String chatBody;
     private volatile boolean chatRejectsJsonMode;
+    /** 前 N 次聊天请求返回 finish_reason=length + 空正文，用来模拟思维链吃光输出。 */
+    private final AtomicInteger chatTruncatedTimes = new AtomicInteger();
+    /** 每次聊天请求实际带的 max_tokens，用来断言预算与重试放大。 */
+    private final java.util.List<Integer> chatBudgets =
+            java.util.Collections.synchronizedList(new java.util.ArrayList<Integer>());
     private final AtomicInteger searchRequests = new AtomicInteger();
     private final AtomicInteger chatRequests = new AtomicInteger();
     private final AtomicReference<String> searchAuthorization = new AtomicReference<>();
@@ -46,6 +51,9 @@ public class AiClientTest {
         responseBody = searchResponse(true, true, false).toString();
         chatBody = chatResponse("{\"title\":\"标题\"}").toString();
         chatRejectsJsonMode = false;
+        chatTruncatedTimes.set(0);
+        chatBudgets.clear();
+        chatRequests.set(0);
         searchBody = "<ol><li class='b_algo'><h2><a href='https://example.com/help'>切问帮助</a></h2>"
                 + "<div class='b_caption'><p>切问支持深度检索和资料整理。</p></div></li></ol>";
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -73,6 +81,7 @@ public class AiClientTest {
             JSONObject payload = JSONUtil.parseObj(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             chatRequests.incrementAndGet();
             chatRequestBody.set(payload);
+            chatBudgets.add(payload.getInt("max_tokens"));
             exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
             if (chatRejectsJsonMode && payload.containsKey("response_format")) {
                 byte[] rejected = JSONUtil.createObj()
@@ -81,6 +90,15 @@ public class AiClientTest {
                 exchange.sendResponseHeaders(400, rejected.length);
                 try (OutputStream output = exchange.getResponseBody()) {
                     output.write(rejected);
+                }
+                return;
+            }
+            if (chatTruncatedTimes.getAndDecrement() > 0) {
+                // 真实现象：推理吃光 max_tokens，finish_reason=length 且 content 为空串。
+                byte[] truncated = truncationResponse().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, truncated.length);
+                try (OutputStream output = exchange.getResponseBody()) {
+                    output.write(truncated);
                 }
                 return;
             }
@@ -271,6 +289,61 @@ public class AiClientTest {
         assertFalse(AiClient.rejectsJsonMode(null));
     }
 
+    /**
+     * 推理模型的思维链也算进 max_tokens。原来硬编码 3000，写 200 字短评实测要 1300 到 2500
+     * reasoning token，正文经常被挤成空串，报「输出被长度限制截断」——观猹 12-14 因此整天没发出猹评。
+     */
+    @Test
+    public void asksForBudgetThatLeavesRoomForReasoningTokens() {
+        client().complete("system", "user", false, true);
+
+        assertTrue("默认预算要给思维链留出空间，实际 " + chatBudgets,
+                chatBudgets.get(0) >= 8000);
+    }
+
+    @Test
+    public void raisesBudgetAndRetriesWhenOutputIsTruncated() {
+        // 真实现象：reasoning 吃光预算时正文是空串，只重试一次就必须能拿到正文。
+        chatTruncatedTimes.set(1);
+
+        String content = client().complete("system", "user", false, true);
+
+        assertEquals(2, chatRequests.get());
+        assertTrue("第一次预算应该小于重试预算：" + chatBudgets,
+                chatBudgets.get(1) > chatBudgets.get(0));
+        assertTrue(content.contains("标题"));
+    }
+
+    @Test
+    public void givesUpWithClearMessageWhenStillTruncatedAtCeiling() {
+        // 一直截断时不能无限翻倍，也不该把空串当成正文返回。
+        chatTruncatedTimes.set(20);
+
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> client().complete("system", "user", false, true));
+
+        assertTrue(error.getMessage().contains("长度限制截断"));
+        assertTrue("重试必须有上限，实际请求 " + chatRequests.get() + " 次", chatRequests.get() <= 3);
+    }
+
+    @Test
+    public void respectsConfiguredMaxTokens() {
+        environment.put("AI_MAX_TOKENS", "12000");
+
+        client().complete("system", "user", false, true);
+
+        assertEquals(12000, chatBudgets.get(0).intValue());
+    }
+
+    @Test
+    public void fallsBackToDefaultWhenMaxTokensIsNotANumber() {
+        environment.put("AI_MAX_TOKENS", "八千");
+
+        client().complete("system", "user", false, true);
+
+        assertEquals(8000, chatBudgets.get(0).intValue());
+    }
+
     private static Set<String> queries(String... values) {
         return new LinkedHashSet<String>(Arrays.asList(values));
     }
@@ -373,7 +446,15 @@ public class AiClientTest {
     /** chat/completions 的成功响应，content 就是模型返回的那段文本。 */
     private static JSONObject chatResponse(String content) {
         return JSONUtil.createObj().set("choices", JSONUtil.createArray().put(JSONUtil.createObj()
+                .set("finish_reason", "stop")
                 .set("message", JSONUtil.createObj().set("content", content))));
+    }
+
+    /** 思维链把 max_tokens 吃光时的响应：正文空串、finish_reason=length。 */
+    private static String truncationResponse() {
+        return JSONUtil.createObj().set("choices", JSONUtil.createArray().put(JSONUtil.createObj()
+                .set("finish_reason", "length")
+                .set("message", JSONUtil.createObj().set("content", "")))).toString();
     }
 
     private static JSONObject searchResponse(boolean withSearch, boolean withSources, boolean withCitation) {
