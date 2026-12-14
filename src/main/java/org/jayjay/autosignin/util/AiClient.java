@@ -152,6 +152,10 @@ public class AiClient {
     /**
      * 指定模型名调用：内容库补货要按自己的预算在多个模型间切换，
      * 不能只靠「主模型 / 备用模型」这一层抽象。
+     * <p>
+     * {@code maxTokens <= 0} 表示「用本客户端统一配置的预算」（AI_MAX_TOKENS，默认 8000），
+     * 不再回落到曾经写死的 2000——那比推理模型实测需要的 1300 到 2500 个 reasoning token
+     * 还紧，正文会被挤成空串并静默返回 null 走降级。命中截断时同样翻倍重试一次。
      */
     public String completeOrNull(String system, String user, String model,
                                  int maxTokens, int timeout, String logTag) {
@@ -163,14 +167,31 @@ public class AiClient {
             messages.add(JSONUtil.createObj().set("role", "system").set("content", system));
         }
         messages.add(JSONUtil.createObj().set("role", "user").set("content", user));
-        JSONObject payload = JSONUtil.createObj()
-                .set("model", model)
-                .set("max_tokens", maxTokens <= 0 ? 2000 : maxTokens)
-                .set("messages", messages);
+        int budget = maxTokens > 0 ? maxTokens : (this.maxTokens > 0 ? this.maxTokens : DEFAULT_MAX_TOKENS);
         try {
-            JSONObject json = request(chatEndpoint(baseUrl), payload, timeout <= 0 ? CHAT_TIMEOUT : timeout);
-            String content = contentOf(json, model);
-            return StrUtil.isBlank(content) ? null : StrUtil.trim(content);
+            while (true) {
+                JSONObject payload = JSONUtil.createObj()
+                        .set("model", model)
+                        .set("max_tokens", budget)
+                        .set("messages", messages);
+                JSONObject json = request(chatEndpoint(baseUrl), payload,
+                        timeout <= 0 ? CHAT_TIMEOUT : timeout);
+                String content = contentOfQuietly(json);
+                if (StrUtil.isNotBlank(content)) {
+                    return StrUtil.trim(content);
+                }
+                if (truncated(json) && budget < MAX_TOKEN_CEILING) {
+                    int raised = Math.min(budget * 2, MAX_TOKEN_CEILING);
+                    System.out.println("[AI] " + model + " 输出被截断（max_tokens " + budget
+                            + "），提到 " + raised + " 重试");
+                    budget = raised;
+                    continue;
+                }
+                // 到这一步才是真的失败：要么截断已到上限，要么服务没给正文。只打一次日志。
+                System.out.println("[AI] " + (truncated(json) ? "输出被长度限制截断" : "服务没有返回文案")
+                        + "（" + model + "）");
+                return null;
+            }
         } catch (RuntimeException e) {
             // 超时、连接重置、服务返回错误都以异常形式上来。这里必须接住：
             // 调用方要靠 null 走降级，不能让异常冒到任务主流程。
@@ -179,18 +200,23 @@ public class AiClient {
         }
     }
 
-    /** 从响应里取正文；结构与失败原因都按同一套规则判定。 */
-    private static String contentOf(JSONObject json, String model) {
-        JSONArray choices = json.getJSONArray("choices");
+    /** 响应是否因长度限制被截断（正文为空但 finish_reason=length）。 */
+    private static boolean truncated(JSONObject json) {
+        JSONArray choices = json == null ? null : json.getJSONArray("choices");
         if (choices == null || choices.isEmpty()) {
-            System.out.println("[AI] 服务没有返回文案（" + model + "）");
+            return false;
+        }
+        return "length".equals(choices.getJSONObject(0).getStr("finish_reason"));
+    }
+
+    /** 安静版取正文：不打日志，供需要自己决定何时报告失败的调用方使用。 */
+    private static String contentOfQuietly(JSONObject json) {
+        JSONArray choices = json == null ? null : json.getJSONArray("choices");
+        if (choices == null || choices.isEmpty()) {
             return null;
         }
         JSONObject message = choices.getJSONObject(0).getJSONObject("message");
         if (message == null || StrUtil.isBlank(message.getStr("content"))) {
-            String finish = choices.getJSONObject(0).getStr("finish_reason");
-            System.out.println("[AI] " + ("length".equals(finish) ? "输出被长度限制截断" : "服务没有返回文案")
-                    + "（" + model + "）");
             return null;
         }
         return message.getStr("content");

@@ -36,8 +36,15 @@ final class SiemensCopywriter {
     private static final int AI_FAILURE_LIMIT = 2;
     /** 单条文案生成的超时。 */
     static final int AI_TIMEOUT_MILLIS = 100_000;
-    /** 外部文案接口的输出上限。推理模型会先消耗 token 再出正文，给足预算。 */
-    private static final int MAX_TOKENS = 2000;
+    /**
+     * 外部文案接口的输出上限：0 表示交给 {@code AiClient} 用统一预算
+     * （AI_MAX_TOKENS，默认 8000）。
+     * <p>
+     * 原来这里写死 2000，注释还说「给足预算」，但推理模型的思维链也计入该额度：
+     * 实测 200 字正文要 1300 到 2500 个 reasoning token，2000 会让正文被挤成空串，
+     * 而 {@code completeOrNull} 只会静默返回 null 去降级，看不出是被截断。
+     */
+    private static final int MAX_TOKENS = 0;
     /** 商城西游 AI 的问答接口。 */
     private static final String AI_CHAT_URL = "https://dida-server.siemens.com.cn/v1/external_chat/qa";
     private static final String MALL_REFERER = "https://mall.siemens.com.cn/pcweb/xiyouAi?platform=3";

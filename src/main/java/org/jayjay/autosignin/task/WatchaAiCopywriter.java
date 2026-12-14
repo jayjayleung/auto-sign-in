@@ -137,18 +137,22 @@ class WatchaAiCopywriter {
         String system = reviewSystem();
         String feedback = null;
         String lastFailure = UNREADABLE;
-        boolean fallback = false;
+        // 猹评是唯一有硬形状约束的文案（段数/篇幅/小标题），且发出去被折叠会记 strike。
+        // 备用模型 lite 实测在这套约束下 4 种形状只过 1 次（另三次分别是锚点缺失、段数错、篇幅超），
+        // 而主模型同样 4 种形状 4 次全过。所以两次机会都给主模型：
+        // 抛异常说明是暂时性故障（超时/截断/网关），换模型不会更好，同模型重试更有意义；
+        // 校验不过则带着具体原因重写（12-02 就是这样过的）。
+        // 宁可今天不发，也不把不合格草稿发出去——折叠比漏发代价大得多。
         for (int attempt = 0; attempt < 2; attempt++) {
             String prompt = feedback == null ? user : user + "\n上次的问题：" + feedback + "。请重写。";
-            String label = "猹评文案第 " + (attempt + 1) + " 次（" + client.modelName(fallback) + "）";
+            String label = "猹评文案第 " + (attempt + 1) + " 次（" + client.modelName(false) + "）";
             long started = System.currentTimeMillis();
             String content;
             try {
-                content = client.complete(system, prompt, fallback, true);
+                content = client.complete(system, prompt, false, true);
             } catch (Exception e) {
                 lastFailure = StrUtil.blankToDefault(e.getMessage(), "文案生成失败");
                 feedback = "服务没有返回可用文案";
-                fallback = true;
                 System.out.println("[观猹] " + label + "生成失败，耗时 " + seconds(started) + " 秒：" + lastFailure);
                 continue;
             }
@@ -160,9 +164,6 @@ class WatchaAiCopywriter {
             System.out.println("[观猹] " + label + "未通过校验，耗时 " + seconds(started) + " 秒：" + result.failure);
             lastFailure = result.failure;
             feedback = result.failure;
-            if (UNREADABLE.equals(result.failure)) {
-                fallback = true;
-            }
         }
         return DraftResult.failed(lastFailure);
     }

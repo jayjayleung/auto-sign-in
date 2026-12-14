@@ -437,6 +437,50 @@ public class AiClientTest {
         assertEquals("test-model", chatRequestBody.get().getStr("model"));
     }
 
+    /**
+     * 预算传 0 表示「用统一配置」，不能回落到曾经写死的 2000。
+     * 推理模型的思维链也计入 max_tokens，2000 比实测需要的 1300 到 2500 还紧，
+     * 正文会被挤成空串，而这里只会静默返回 null 去降级，日志看不出是被截断。
+     */
+    @Test
+    public void completeOrNull零预算时继承统一配置() {
+        chatBody = chatResponse("正文").toString();
+
+        assertEquals("正文", client().completeOrNull(null, "x", "m", 0, 5000, "测试"));
+        assertEquals(8000, chatBudgets.get(0).intValue());
+    }
+
+    @Test
+    public void completeOrNull零预算时也认AI_MAX_TOKENS() {
+        environment.put("AI_MAX_TOKENS", "12000");
+        chatBody = chatResponse("正文").toString();
+
+        client().completeOrNull(null, "x", "m", 0, 5000, "测试");
+
+        assertEquals(12000, chatBudgets.get(0).intValue());
+    }
+
+    @Test
+    public void completeOrNull命中截断时翻倍重试() {
+        chatTruncatedTimes.set(1);
+
+        String content = client().completeOrNull(null, "x", "m", 0, 5000, "测试");
+
+        assertTrue("应当重试后拿到正文，实际 " + content, content != null && content.contains("标题"));
+        assertEquals(2, chatRequests.get());
+        assertTrue("第一次预算应小于重试预算：" + chatBudgets,
+                chatBudgets.get(1) > chatBudgets.get(0));
+    }
+
+    @Test
+    public void completeOrNull截断到上限后放弃并返回null() {
+        chatTruncatedTimes.set(20);
+        AiClient client = client();
+
+        assertNull(client.completeOrNull(null, "x", "m", 0, 5000, "测试"));
+        assertTrue("重试必须有上限，实际请求 " + chatRequests.get() + " 次", chatRequests.get() <= 3);
+    }
+
     private static JSONObject functionResponse(String name, String arguments) {
         return JSONUtil.createObj().set("status", "completed").set("output", JSONUtil.createArray()
                 .put(JSONUtil.createObj().set("type", "function_call").set("status", "completed")

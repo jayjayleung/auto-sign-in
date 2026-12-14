@@ -263,4 +263,74 @@ public class WatchaAiCopywriterTest {
         }
         throw new IllegalStateException("找不到单段计划");
     }
+
+    /**
+     * 猹评有硬形状约束（段数/篇幅/小标题），备用模型 lite 实测在真实提示词下 4 种形状只过 1 次，
+     * 而主模型 4 次全过；发出去被折叠会记 strike。所以两次机会都给主模型，
+     * 不能因为一次异常就把最后机会交给 lite。这里用真实 HTTP 桩验证两条请求的 model 都是主模型。
+     */
+    @Test
+    public void reviewRetriesWithMainModelInsteadOfFallback() throws Exception {
+        List<String> models = Collections.synchronizedList(new ArrayList<String>());
+        java.util.concurrent.atomic.AtomicInteger calls =
+                new java.util.concurrent.atomic.AtomicInteger();
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer
+                .create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            models.add(JSONUtil.parseObj(body).getStr("model"));
+            int nth = calls.incrementAndGet();
+            String payload;
+            int status = 200;
+            if (nth == 1) {
+                // 第一次抛错，触发原来的「换备用模型」分支；新逻辑应当仍然用主模型重试。
+                payload = "{\"error\":{\"message\":\"busy\"}}";
+                status = 500;
+            } else {
+                payload = JSONUtil.createObj().set("choices", JSONUtil.createArray().put(
+                        JSONUtil.createObj().set("finish_reason", "stop")
+                                .set("message", JSONUtil.createObj().set("content",
+                                        "{\"paragraphs\":[\"" + reviewBody(220) + "\"],\"heading\":\"\"}"))))
+                        .toString();
+            }
+            byte[] bytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+            exchange.sendResponseHeaders(status, bytes.length);
+            try (java.io.OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        server.start();
+        try {
+            java.util.Map<String, String> env = new java.util.HashMap<String, String>();
+            env.put("AI_BASE_URL", "http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
+            env.put("AI_API_KEY", "k");
+            env.put("AI_MODEL", "main-model");
+            env.put("AI_FALLBACK_MODEL", "backup-model");
+            WatchaAiCopywriter copywriter = new WatchaAiCopywriter(env);
+            WatchaReviewPlan plan = singleParagraphPlan();
+
+            WatchaAiCopywriter.DraftResult result = copywriter.writeReview(
+                    "Flowmore (拂墨)", "口号", "分类", PRODUCT_7, "官网首页", plan);
+
+            assertTrue("第二次应当能拿到可用草稿：" + result.failure, result.ok());
+            assertEquals("两次都应使用主模型：" + models, 2, models.size());
+            assertEquals("main-model", models.get(0));
+            assertEquals("main-model", models.get(1));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /**
+     * 生成一段指定字数的中文正文，供桩返回。
+     * 必须带上真实锚点（产品名拆出的「拂墨」），否则会被锚点校验先拦住，测不到重试逻辑。
+     */
+    private static String reviewBody(int chars) {
+        StringBuilder text = new StringBuilder("我拿拂墨查同一批资料，前后过了两遍");
+        while (text.length() < chars) {
+            text.append("，第二遍明显快一些，翻出来的段落也能直接接着往下写，不用再自己回头对");
+        }
+        return text.substring(0, Math.min(text.length(), chars));
+    }
 }
