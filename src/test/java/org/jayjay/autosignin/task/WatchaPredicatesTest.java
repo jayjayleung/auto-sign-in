@@ -8,6 +8,7 @@ import java.util.Set;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -187,11 +188,23 @@ public class WatchaPredicatesTest {
     }
 
     @Test
-    public void 奖励后缀只在正数时出现() {
-        assertEquals("，获得 15 瓜子", WatchaCheckInTask.rewardSuffix(15));
-        assertEquals("", WatchaCheckInTask.rewardSuffix(0));
-        assertEquals("", WatchaCheckInTask.rewardSuffix(-5));
-        assertEquals("", WatchaCheckInTask.rewardSuffix(null));
+    public void 周进度保留零值且不把缺失和无效值报成零() {
+        assertEquals(Integer.valueOf(0), WatchaCheckInTask.weeklyCount(obj("\"state\":{\"count\":0}")));
+        assertEquals(Integer.valueOf(2), WatchaCheckInTask.weeklyCount(obj("\"state\":{\"count\":\"2\"}")));
+        assertEquals(Integer.valueOf(3), WatchaCheckInTask.weeklyCount(obj("\"state\":{\"count\":5}")));
+        assertNull(WatchaCheckInTask.weeklyCount(obj("\"state\":{}")));
+        assertNull(WatchaCheckInTask.weeklyCount(obj("\"state\":\"bad\"")));
+        assertNull(WatchaCheckInTask.weeklyCount(obj("\"state\":{\"count\":\"bad\"}")));
+        assertNull(WatchaCheckInTask.weeklyCount(obj("\"status\":\"expired\",\"state\":{\"count\":2}")));
+        assertNull(WatchaCheckInTask.weeklyCount(null));
+    }
+
+    @Test
+    public void 领取成功但没有瓜子数时只报已领取() {
+        assertEquals("15 瓜子", WatchaCheckInTask.rewardAmount(15));
+        assertEquals("已领取", WatchaCheckInTask.rewardAmount(0));
+        assertEquals("已领取", WatchaCheckInTask.rewardAmount(-5));
+        assertEquals("已领取", WatchaCheckInTask.rewardAmount(null));
     }
 
     @Test

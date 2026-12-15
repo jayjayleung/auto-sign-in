@@ -9,6 +9,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.jayjay.autosignin.entity.SiteResult;
+import org.jayjay.autosignin.util.MessageRenderer;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -53,6 +54,7 @@ public class WatchaCheckInTaskTest {
     private volatile String loginMessage = "";
     private volatile boolean questServerEnabled;
     private volatile boolean product7Reviewed;
+    private volatile boolean creditPublishedReview;
     private volatile boolean dailyClaimed;
     private volatile boolean dailyReceivable;
     private volatile boolean dailyReceived;
@@ -316,9 +318,9 @@ public class WatchaCheckInTaskTest {
 
         String message = task.getMessageBlocks().toString();
         assertFalse("休息日不该报成「都已评过」：" + message, message.contains("推荐产品都已评过"));
-        assertTrue("要说清是节奏模型的空档：" + message, message.contains("今天不写"));
-        assertTrue("要说明不是故障：" + message, message.contains("非故障"));
-        assertTrue("要给出下次日期：" + message, message.contains("下次猹评："));
+        assertTrue(message.contains("今日猹评：未安排（下次 " + WatchaReviewPlan.nextActiveDay(today, 1.0d, seed) + "）"));
+        assertFalse(message.contains("节奏模型"));
+        assertEquals(SiteResult.OK, task.getNotificationSection().getResult());
         assertEquals("休息日不该去挑产品", 0, reviewRequests.get());
         assertEquals("休息日不该发猹评", 0, reviewPosts.get());
     }
@@ -551,6 +553,7 @@ public class WatchaCheckInTaskTest {
         assertTrue("禁言提示要在：" + message, message.contains("已被监猹委禁言"));
         assertTrue("领奖失败要写进通知：" + message, message.contains("领取奖励失败：每日产品猹评"));
         assertTrue("要给出原因：" + message, message.contains("领奖服务暂不可用"));
+        assertEquals("奖励明细\n每日签到：8 瓜子", task.getMessageBlocks().get(2).toString());
         assertEquals("领奖失败不该把签到判成失败", SiteResult.RESTRICTED,
                 task.getNotificationSection().getResult());
     }
@@ -579,9 +582,7 @@ public class WatchaCheckInTaskTest {
     }
 
     @Test
-    public void 回评文案是结论加目标两行() throws Exception {
-        // 回评分支此前完全没有测试覆盖。文案改成「结论 + 目标」两行，
-        // 与猹评的「已发布 / 目标 / 形状」保持同一骨架。
+    public void 猹评和回评各用一行说明目标与结果() throws Exception {
         replyTargetExists = true;
         Map<String, String> environment = accountWithAi();
         environment.put("WATCHA_PUBLISH_POST", "false");
@@ -600,9 +601,9 @@ public class WatchaCheckInTaskTest {
 
         assertEquals("应当真的回了一条", 1, replyPosts.get());
         String message = task.getMessageBlocks().toString();
-        assertTrue("结论行要单独一行：" + message, message.contains("回评：已回复\n"));
-        assertTrue("目标要另起一行：" + message, message.contains("目标：路人甲 的猹评"));
-        assertFalse("不该再把目标塞进结论行：" + message, message.contains("回评：已回复 路人甲"));
+        assertTrue(message, message.contains("今日猹评：切问（已发布）\n今日回评：路人甲（已回复）"));
+        assertFalse(message.contains("目标："));
+        assertFalse(message.contains("形状："));
     }
 
     @Test
@@ -992,9 +993,10 @@ public class WatchaCheckInTaskTest {
         assertEquals("secret-password", login.getStr("password"));
         assertEquals(1, checkInRequests.get());
         assertTrue(checkedIn);
-        assertEquals(1, task.getMessageBlocks().size());
-        assertEquals("用户名：观猹用户\n瓜子：128\n连续签到：5 天\n签到结果：签到成功，获得 8 瓜子",
+        assertEquals(2, task.getMessageBlocks().size());
+        assertEquals("用户名：观猹用户\n瓜子：128（本次获得 8）\n连续签到：5 天\n签到结果：签到成功",
                 task.getMessageBlocks().get(0).toString());
+        assertEquals("奖励明细\n每日签到：8 瓜子", task.getMessageBlocks().get(1).toString());
         assertFalse(task.buildNotificationSection().toString().contains("secret-password"));
     }
 
@@ -1007,9 +1009,49 @@ public class WatchaCheckInTaskTest {
         WatchaCheckInTask task = task(environment);
         task.run();
 
-        assertEquals(1, task.getMessageBlocks().size());
-        assertEquals("用户名：观猹用户\n瓜子：120（签到前，任务后读取失败）\n连续签到：5 天\n签到结果：签到成功，获得 8 瓜子",
+        assertEquals(2, task.getMessageBlocks().size());
+        assertEquals("用户名：观猹用户\n瓜子：120（签到前，任务后读取失败）\n连续签到：5 天\n签到结果：签到成功",
                 task.getMessageBlocks().get(0).toString());
+        assertEquals("奖励明细\n每日签到：8 瓜子", task.getMessageBlocks().get(1).toString());
+    }
+
+    @Test
+    public void compactNotificationUsesUpdatedProgressAndSeparateRewardBlock() {
+        productIds = new int[]{7};
+        creditPublishedReview = true;
+        Map<String, String> cfg = reviewConfig();
+        cfg.put("WATCHA_REPLY_RATE", "1");
+        cfg.put("WATCHA_PUBLISH_POST", "true");
+        cfg.put("WATCHA_POST_FORCE", "false");
+        cfg.put("WATCHA_POST_QUIET_WEEK_RATE", "0");
+        // 选一个今天没有发帖安排的测试账号，确保每周都能覆盖同一份模板。
+        LocalDate today = LocalDate.now(org.jayjay.autosignin.util.Clock.SHANGHAI);
+        String account = java.util.stream.IntStream.range(0, 100)
+                .mapToObj(i -> "reader" + i + "@example.com")
+                .filter(name -> !WatchaReviewPlan.postRhythmOn(today, 0, Math.abs(name.hashCode()) % 997 * 7 + 131).today)
+                .findFirst().orElseThrow();
+        cfg.put("WATCHA_USERNAME", account);
+        WatchaCheckInTask task = questTask(cfg);
+        task.run();
+
+        assertEquals(1, reviewPosts.get());
+        assertEquals(0, discussRequests.get());
+        assertEquals(3, questFetches.get());
+        assertEquals(2, balanceRequests.get());
+        assertEquals(3, task.getMessageBlocks().size());
+        assertEquals("用户名：观猹用户\n瓜子：188（本次获得 68）\n连续签到：5 天\n签到结果：签到成功",
+                task.getMessageBlocks().get(0).toString());
+        assertEquals("今日猹评：切问（已发布）\n今日回评：暂无合适目标\n本周猹评：1/3 篇\n本周发帖：0/3 篇（今日未安排）",
+                task.getMessageBlocks().get(1).toString());
+        assertEquals("奖励明细\n每日签到：8 瓜子\n每日猹评：30 瓜子\n每周猹评：30 瓜子",
+                task.getMessageBlocks().get(2).toString());
+        var sections = Collections.singletonList(task.getNotificationSection());
+        String markdown = MessageRenderer.toMarkdown(sections);
+        assertTrue(markdown.contains("签到结果：签到成功\n\n今日猹评：切问（已发布）"));
+        assertTrue(markdown.contains("（今日未安排）\n\n奖励明细  \n每日签到：8 瓜子"));
+        String html = MessageRenderer.toHtml(sections);
+        assertTrue(html.contains("签到结果：签到成功</p><p>今日猹评：切问（已发布）"));
+        assertTrue(html.contains("（今日未安排）</p><p>奖励明细<br>每日签到：8 瓜子"));
     }
 
     @Test
@@ -1021,12 +1063,9 @@ public class WatchaCheckInTaskTest {
         WatchaCheckInTask task = questTask(accountWithAi());
         task.run();
 
-        assertEquals("用户名：观猹用户\n瓜子：180\n连续签到：4 天\n签到结果：今日已签到",
+        assertEquals("用户名：观猹用户\n瓜子：180（本次获得 60）\n连续签到：4 天\n签到结果：今日已签到",
                 task.getMessageBlocks().get(0).toString());
-        String quest = task.getMessageBlocks().get(1).toString();
-        assertTrue(quest.contains("领取奖励：每日产品猹评，获得 30 瓜子\n"));
-        assertTrue(quest.contains("领取奖励：每周猹评 1/3 篇，获得 30 瓜子\n"));
-        assertTrue(quest.endsWith("\n本次获得瓜子：60"));
+        assertEquals("奖励明细\n每日猹评：30 瓜子\n每周猹评：30 瓜子", task.getMessageBlocks().get(2).toString());
     }
 
     @Test
@@ -1041,13 +1080,12 @@ public class WatchaCheckInTaskTest {
         JSONObject newbie = JSONUtil.createObj().set("title", "完善个人资料");
         JSONObject noTarget = JSONUtil.createObj().set("title", "发布 1 篇帖子");
 
-        assertEquals("每周猹评 2/3 篇", WatchaCheckInTask.claimLabel("weekly.review", "每周猹评", weekly, 3));
+        assertEquals("每周猹评", WatchaCheckInTask.claimLabel("weekly.review", "每周猹评", weekly));
         assertEquals("笔耕不辍 I（发布 20 篇猹评）",
-                WatchaCheckInTask.claimLabel("milestone.review", "笔耕不辍", milestone, 3));
+                WatchaCheckInTask.claimLabel("milestone.review", "笔耕不辍", milestone));
         assertEquals("新手任务 · 完善个人资料",
-                WatchaCheckInTask.claimLabel("growth.newbie.v2", "新手任务", newbie, 4));
-        assertEquals("每周发帖 · 发布 1 篇帖子",
-                WatchaCheckInTask.claimLabel("weekly.posting", "每周发帖", noTarget, 3));
+                WatchaCheckInTask.claimLabel("growth.newbie.v2", "新手任务", newbie));
+        assertEquals("每周发帖", WatchaCheckInTask.claimLabel("weekly.posting", "每周发帖", noTarget));
     }
 
     @Test
@@ -1061,13 +1099,14 @@ public class WatchaCheckInTaskTest {
     }
 
     @Test
-    public void omitsTotalWhenItOnlyRepeatsCheckInReward() {
-        assertNull(WatchaCheckInTask.guaziIncrease(120, 128, 8));
-        assertNull(WatchaCheckInTask.guaziIncrease(120, 120, 0));
-        assertNull(WatchaCheckInTask.guaziIncrease(null, 128, 0));
-        assertNull(WatchaCheckInTask.guaziIncrease(120, null, 0));
-        assertEquals(Integer.valueOf(83), WatchaCheckInTask.guaziIncrease(120, 203, 8));
-        assertEquals(Integer.valueOf(60), WatchaCheckInTask.guaziIncrease(120, 180, 0));
+    public void reportsOnlyMeasuredPositiveBalanceChanges() {
+        assertEquals(Integer.valueOf(8), WatchaCheckInTask.guaziIncrease(120, 128));
+        assertNull(WatchaCheckInTask.guaziIncrease(120, 120));
+        assertNull(WatchaCheckInTask.guaziIncrease(120, 119));
+        assertNull(WatchaCheckInTask.guaziIncrease(null, 128));
+        assertNull(WatchaCheckInTask.guaziIncrease(120, null));
+        assertEquals(Integer.valueOf(83), WatchaCheckInTask.guaziIncrease(120, 203));
+        assertEquals(Integer.valueOf(60), WatchaCheckInTask.guaziIncrease(120, 180));
     }
 
     @Test
@@ -1120,13 +1159,13 @@ public class WatchaCheckInTaskTest {
         assertEquals(1, claimPaths.size());
         assertTrue(claimPaths.get(0).contains("posting_1"));
         assertTrue(claimBodies.get(0).contains("102"));
-        assertTrue(task.getMessageBlocks().get(0).toString().contains("瓜子：143"));
+        assertTrue(task.getMessageBlocks().get(0).toString().contains("瓜子：143（本次获得 23）"));
         String quest = task.getMessageBlocks().get(1).toString();
         assertTrue(quest.contains("切问 " + baseUrl + "/products/7"));
         assertTrue(quest.contains("时者 " + baseUrl + "/products/8"));
-        assertTrue(quest.contains("本周帖子：已发布（1/3）"));
+        assertTrue(quest.contains("本周发帖：1/3 篇（今日已发布）"));
         assertTrue(quest.contains("标题：" + POST_TITLE));
-        assertTrue(quest.endsWith("本次获得瓜子：23"));
+        assertEquals("奖励明细\n每日签到：8 瓜子\n每周发帖：15 瓜子", task.getMessageBlocks().get(2).toString());
     }
 
     @Test
@@ -1143,9 +1182,11 @@ public class WatchaCheckInTaskTest {
         assertTrue(claimPaths.get(0).contains("/quests/19/claim-reward"));
         assertTrue(claimPaths.get(1).contains("review_1"));
         assertTrue(claimPaths.get(2).contains("posting_1"));
-        String quest = task.getMessageBlocks().get(1).toString();
-        assertTrue(quest.contains("领取奖励：每周发帖 1/3 篇，获得 15 瓜子\n"));
-        assertTrue(quest.endsWith("\n本次获得瓜子：83"));
+        assertTrue(task.getMessageBlocks().get(0).toString().contains("瓜子：203（本次获得 83）"));
+        assertEquals("今日猹评：已完成\n本周猹评：1/3 篇\n本周发帖：1/3 篇（今日已发布）\n标题：" + POST_TITLE,
+                task.getMessageBlocks().get(1).toString());
+        assertEquals("奖励明细\n每日签到：8 瓜子\n每日猹评：30 瓜子\n每周猹评：30 瓜子\n每周发帖：15 瓜子",
+                task.getMessageBlocks().get(2).toString());
     }
 
     @Test
@@ -1157,7 +1198,7 @@ public class WatchaCheckInTaskTest {
 
         assertEquals(0, discussRequests.get());
         String quest = task.getMessageBlocks().get(1).toString();
-        assertTrue(quest.contains("本周帖子：今日已发过"));
+        assertTrue(quest.contains("本周发帖：0/3 篇（今日已发过）"));
     }
 
     @Test
@@ -1177,7 +1218,7 @@ public class WatchaCheckInTaskTest {
         // 否则断言会随「今天跑的是哪一天」飘，也抓不到「节奏被整个绕过」的回归。
         LocalDate today = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
         int weekSeed = Math.abs("user@example.com".hashCode()) % 997 * 7 + 131;
-        boolean scheduled = WatchaReviewPlan.postRhythmOn(today, 0.4, weekSeed).today;
+        WatchaReviewPlan.PostRhythm rhythm = WatchaReviewPlan.postRhythmOn(today, 0.4, weekSeed);
 
         Map<String, String> environment = accountWithAi();
         environment.put("WATCHA_POST_FORCE", "false");
@@ -1187,15 +1228,16 @@ public class WatchaCheckInTaskTest {
         task.run();
 
         String message = task.getMessageBlocks().get(1).toString();
-        if (scheduled) {
+        if (rhythm.today) {
             assertTrue("节奏排到今天时应当正常发帖，实际通知：" + message,
                     discussRequests.get() == 1 || message.contains("最近已经发过帖")
                             || message.contains("介绍太短") || message.contains("没有今日推荐"));
         } else {
             assertEquals("节奏没排今天就不该发帖（" + today + "），实际通知：" + message,
                     0, discussRequests.get());
-            assertTrue("要说明是节奏空档而非故障：" + message, message.contains("今天不写"));
-            assertTrue("要说明不是故障：" + message, message.contains("非故障"));
+            assertTrue(message, message.contains("本周发帖：0/3 篇（" + (rhythm.quota == 0 ? "本周" : "今日") + "未安排）"));
+            assertFalse(message.contains("节奏模型"));
+            assertEquals(SiteResult.OK, task.getNotificationSection().getResult());
         }
     }
 
@@ -1219,10 +1261,10 @@ public class WatchaCheckInTaskTest {
         if (quota <= 2) {
             assertEquals("配额 " + quota + " 已写满 2 篇，不该再发：" + message,
                     0, discussRequests.get());
-            assertTrue("要说清是写满：" + message, message.contains("已写满"));
+            assertTrue(message, message.contains(quota == 0 ? "本周未安排" : "本周计划已完成"));
         } else {
             // 配额 3 时站点 count=2 还没满，今天若轮到就该继续发（节奏本身由其他用例覆盖）。
-            assertTrue("配额 3 时不该报写满：" + message, !message.contains("已写满"));
+            assertFalse("配额 3 时不该报写满：" + message, message.contains("本周计划已完成"));
         }
     }
 
@@ -1373,7 +1415,8 @@ public class WatchaCheckInTaskTest {
         task.run();
 
         String message = task.getMessageBlocks().get(1).toString();
-        assertEquals("今日猹评：体验后可在产品页填写\n切问 " + baseUrl + "/products/7\n时者 " + baseUrl + "/products/8", message);
+        assertEquals("今日猹评：体验后可在产品页填写\n切问 " + baseUrl + "/products/7\n时者 " + baseUrl
+                + "/products/8\n本周猹评：0/3 篇", message);
         assertEquals(1, questFetches.get());
         assertEquals(0, receiveRequests.get());
         assertTrue(claimPaths.isEmpty());
@@ -1436,8 +1479,9 @@ public class WatchaCheckInTaskTest {
         WatchaCheckInTask task = questTask(environment);
         task.run();
 
-        // 提醒关掉、帖子也没开：只有签到块，没有任务块
-        assertEquals(1, task.getMessageBlocks().size());
+        // 提醒关掉、帖子也没开，只有签到概况和签到奖励。
+        assertEquals(2, task.getMessageBlocks().size());
+        assertEquals("奖励明细\n每日签到：8 瓜子", task.getMessageBlocks().get(1).toString());
         assertFalse(task.getMessageBlocks().toString().contains("体验后可在产品页填写"));
     }
 
@@ -1545,7 +1589,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, aiRequests.get());
         assertEquals(0, reviewRequests.get());
         assertEquals(0, discussRequests.get());
-        assertEquals("今日猹评：今日已完成\n本周进度：1/3（周任务还差 2 条）\n本周帖子：已完成 3/3",
+        assertEquals("今日猹评：已完成\n本周猹评：1/3 篇\n本周发帖：3/3 篇（已完成）",
                 task.getMessageBlocks().get(1).toString());
     }
 
@@ -1560,7 +1604,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, reviewRequests.get());
         String message = task.getMessageBlocks().get(1).toString();
         assertTrue(message.contains("切问 " + baseUrl + "/products/7"));
-        assertTrue(message.endsWith("本周帖子：已跳过\n原因：推荐产品介绍太短，写不出有依据的内容"));
+        assertTrue(message.endsWith("本周发帖：0/3 篇（已跳过）\n原因：推荐产品介绍太短，写不出有依据的内容"));
     }
 
     @Test
@@ -1575,7 +1619,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, discussRequests.get());
         String message = task.getMessageBlocks().get(1).toString();
         assertTrue(message.contains("切问 " + baseUrl + "/products/7"));
-        assertTrue(message.contains("本周帖子：已跳过\n原因：出现了不适合的说法"));
+        assertTrue(message.contains("本周发帖：0/3 篇（已跳过）\n原因：出现了不适合的说法"));
     }
 
     @Test
@@ -1641,7 +1685,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(SiteResult.PARTIAL, task.getNotificationSection().getResult());
         assertTrue(quest.contains("文案生成失败"));
         assertTrue(quest.contains("busy"));
-        assertTrue(quest.contains("本周帖子：已跳过\n原因：文案生成失败：busy"));
+        assertTrue(quest.contains("本周发帖：0/3 篇（已跳过）\n原因：文案生成失败：busy"));
         assertFalse(quest.contains("文案接口不可用"));
     }
 
@@ -1659,7 +1703,7 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, reviewRequests.get());
         assertEquals(0, discussRequests.get());
         String quest = task.getMessageBlocks().get(1).toString();
-        assertTrue(quest.contains("本周帖子：已跳过\n原因：文案生成失败：公开搜索返回 HTTP 503"));
+        assertTrue(quest.contains("本周发帖：0/3 篇（已跳过）\n原因：文案生成失败：公开搜索返回 HTTP 503"));
         assertFalse(quest.contains("文案接口不可用"));
     }
 
@@ -1689,7 +1733,7 @@ public class WatchaCheckInTaskTest {
 
         assertEquals(1, checkInRequests.get());
         assertEquals(0, aiRequests.get());
-        assertEquals("本周帖子：已跳过\n原因：文案接口配置不完整", task.getMessageBlocks().get(1).toString());
+        assertEquals("本周发帖：已跳过\n原因：文案接口配置不完整", task.getMessageBlocks().get(1).toString());
     }
 
     @Test
@@ -1701,7 +1745,8 @@ public class WatchaCheckInTaskTest {
         assertEquals(0, aiRequests.get());
         assertEquals(0, reviewRequests.get());
         assertEquals(0, discussRequests.get());
-        assertEquals(1, task.getMessageBlocks().size());
+        assertEquals(2, task.getMessageBlocks().size());
+        assertEquals("奖励明细\n每日签到：8 瓜子", task.getMessageBlocks().get(1).toString());
     }
 
     @Test
@@ -2274,6 +2319,9 @@ public class WatchaCheckInTaskTest {
                 }
                 reviewBody.set(requestBody);
                 reviewPosts.incrementAndGet();
+                if (creditPublishedReview) {
+                    product7Reviewed = true;
+                }
                 myReviewExists = !delayReviewVisibility;
                 json(exchange, 200, omitReviewId ? "{\"statusCode\":200,\"data\":{}}" : "{\"statusCode\":200,\"data\":{\"id\":9001}}");
                 return;
@@ -2643,7 +2691,10 @@ public class WatchaCheckInTaskTest {
             product++;
         }
         productIds = new int[]{product};
-        questTask(cfg).run();
+        WatchaCheckInTask task = questTask(cfg);
+        task.run();
+        assertTrue(task.getMessageBlocks().toString().contains("（试运行，未提交）"));
+        assertFalse(task.getMessageBlocks().toString().contains("形状："));
         assertTrue(aiRequests.get() > 0);
         assertEquals(0, reviewPosts.get());
         assertEquals(0, mirrorCalls.get());
