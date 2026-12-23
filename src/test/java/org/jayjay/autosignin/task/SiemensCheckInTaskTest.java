@@ -451,9 +451,15 @@ public class SiemensCheckInTaskTest {
             environment.put("AI_API_KEY", "key");
             environment.put("AI_MODEL", "main-model");
             environment.put("AI_FALLBACK_MODEL", "fallback-model");
-            SiemensCheckInTask task = new SiemensCheckInTask(environment, baseUrl);
+            SiemensCheckInTask task = new SiemensCheckInTask(environment, baseUrl) {
+                @Override
+                Page follow(String url) {
+                    // 主备接口都失败后还会尝试商城登录。模拟无会话，避免访问真实 ONEID。
+                    return null;
+                }
+            };
 
-            assertEquals(null, task.generateWithAi("第一次", null));
+            assertNull(task.generateWithAi("第一次", null));
             assertFalse("只失败一次还不能熔断", task.aiExhausted());
 
             assertEquals(null, task.generateWithAi("第二次", null));

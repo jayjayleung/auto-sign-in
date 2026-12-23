@@ -271,6 +271,31 @@ docker compose down
 
 如果你不想使用 Docker，也可以自行打包后通过系统定时任务运行 JAR。构建需要 JDK 17+，运行需要 Java 17+，并可通过 `crontab` 或 `systemd timer` 做定时触发。
 
+### 2.0 单账号执行入口（实验性）
+
+原有 `java -jar`、定时计划与看板保持可用。构建仍输出 Java 17 字节码，也可用 JDK 25 和 27 构建。
+新增的 `WorkerApplication` 供受信任的执行器在独立进程内调用，当前只适配 TiDB。
+它从标准输入读取一份 UTF-8 JSON（最大 64 KiB，以 EOF 结束），不读取其他账号的环境配置，不发通知，不写整轮记录。
+以下例子缺少会话字段，仅验证协议和错误处理，不向站点发请求。
+
+```bash
+java -cp target/auto-sign-in-0.0.1-SNAPSHOT.jar org.jayjay.autosignin.WorkerApplication <<'JSON'
+{
+    "protocol": "signin/v1",
+    "runId": "demo-01",
+    "siteId": "tidb",
+    "actions": ["verify"],
+    "config": {"loginMode": "cookie"},
+    "credentials": {"cookie": "incomplete"}
+}
+JSON
+```
+
+- `verify` 验证登录态并查询账号资料。只有显式指定 `checkin` 才会尝试签到。每次只允许一个动作。
+- Cookie 模式需要 `csrftoken` 和 `ssid`。密码模式将 `loginMode` 设为 `password`，凭证只提供 `username` 和 `password`。真实凭证由执行器通过私有管道传递，不写入命令行或示例文件。
+- 标准输出只含一份结果。示例将得到 `status=FAILED` 和 `steps[0].code=INVALID_CONFIG`。输入协议无效时进程退出码为 2。合法请求的业务结果应读取 JSON，退出码 0 只说明返回了结果。
+- 此入口未接管现有调度。调用方负责账号授权、单账号互斥、时间上限和结果核对。收到 `UNCONFIRMED`、执行超时或响应丢失时，先核实站点记录，避免重复提交。
+
 ### 只读看板（可选附加）
 
 签到结果除了推送，还会写一份到 `state/run-history/`（可用 `RUN_HISTORY_ENABLED=false` 关闭），

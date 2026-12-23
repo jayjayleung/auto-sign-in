@@ -1,6 +1,5 @@
 package org.jayjay.autosignin.task;
 
-import org.jayjay.autosignin.config.Options;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.HttpRequest;
 import cn.hutool.http.HttpResponse;
@@ -8,6 +7,8 @@ import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import lombok.ToString;
+import org.jayjay.autosignin.config.Options;
 import org.jayjay.autosignin.entity.MessageBlock;
 import org.jayjay.autosignin.entity.MessageLine;
 import org.jayjay.autosignin.entity.NotificationSection;
@@ -16,6 +17,7 @@ import java.net.HttpCookie;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 @Data
 @EqualsAndHashCode(callSuper = true)
@@ -32,15 +34,25 @@ public class TiDbCheckInTask extends CheckInTask {
     String redirectTo = "https://pingkai.cn/tidbcommunity/member";
     /** 服务端在会话失效时返回的 detail，用于把失败转成可直接处理的提示。 */
     static final String AUTH_FAILED_DETAIL = "Authentication credentials were not provided.";
-    private Map<String, String> environment = Options.fromEnvironment().asMap();
+    @ToString.Exclude
+    private final Map<String, String> environment;
     /** 本次是否走 Cookie 模式，决定会话失效时给出哪种处理建议。 */
     private boolean cookieMode;
 
     public TiDbCheckInTask() {
+        this(Options.fromEnvironment().asMap());
     }
 
-    TiDbCheckInTask(Map<String, String> environment) {
-        this.environment = environment;
+    public TiDbCheckInTask(Map<String, String> environment) {
+        this.environment = Map.copyOf(environment);
+    }
+
+    public enum Action { VERIFY, CHECKIN }
+
+    /** 仅向独立执行入口返回机器可读的结论，不转发站点原文和账号信息。 */
+    public enum Outcome {
+        VERIFIED, CHECKED_IN, ALREADY_CHECKED_IN, INVALID_CONFIG, AUTH_FAILED,
+        IDENTITY_UNAVAILABLE, REQUEST_FAILED, UNCONFIRMED
     }
 
     @Override
@@ -50,38 +62,73 @@ public class TiDbCheckInTask extends CheckInTask {
 
     @Override
     public CheckInTask run() {
+        execute(Action.CHECKIN, false);
+        return this;
+    }
+
+    /** 新入口在写操作之前要求确认登录态。旧入口保留原有的整轮通知行为。 */
+    public Outcome execute(Action action) {
+        return execute(Objects.requireNonNull(action), true);
+    }
+
+    private Outcome execute(Action action, boolean singleAccount) {
         try {
-            System.out.println("[TiDB] 签到任务开始");
             String mode = loginMode(environment);
             if (mode == null) {
                 System.err.println("[TiDB] TIDB_LOGIN_MODE 仅支持 password 或 cookie");
                 addMessage("TiDB 签到失败，请查看日志");
                 markFailed();
-                return this;
+                return Outcome.INVALID_CONFIG;
             }
-            if (LOGIN_MODE_COOKIE.equals(mode)) {
-                runWithCookie();
-            } else {
-                runWithPassword();
+            cookieMode = LOGIN_MODE_COOKIE.equals(mode);
+            Session session = cookieMode ? cookieSession(singleAccount) : login();
+            if (session == null) {
+                return enabled && !cookieMode ? Outcome.AUTH_FAILED : Outcome.INVALID_CONFIG;
+            }
+            String username = readUsername(session);
+            if (singleAccount && StrUtil.isBlank(username)) {
+                markFailed();
+                return Outcome.IDENTITY_UNAVAILABLE;
+            }
+            if (action == Action.VERIFY) {
+                return Outcome.VERIFIED;
+            }
+            if (username != null) {
+                addMessage("用户名：", username);
+            }
+            readPoints(session);
+            requireRunning();
+            try {
+                return submit(session);
+            } catch (Exception e) {
+                // 请求可能已到达站点，交给调度端核对，不能直接重试。
+                markFailed();
+                addMessage("TiDB 签到结果待核实");
+                return Outcome.UNCONFIRMED;
             }
         } catch (Exception e) {
-            e.printStackTrace();
+            System.err.println("[TiDB] 请求异常 " + e.getClass().getSimpleName());
             addMessage("TiDB 签到失败，请查看日志");
             markFailed();
+            return Outcome.REQUEST_FAILED;
         }
-        return this;
     }
 
-    private void runWithPassword() {
+    private record Session(List<HttpCookie> cookies, String csrfToken) {
+        @Override
+        public String toString() {
+            return "TiDB session [redacted]";
+        }
+    }
+
+    private Session login() {
         String tidbUsername = environment.get("TIDB_USERNAME");
         String tidbPassword = environment.get("TIDB_PASSWORD");
         if (StrUtil.isBlank(tidbUsername) || StrUtil.isBlank(tidbPassword)) {
-            System.out.println("[TiDB] 用户名或密码未配置，跳过签到");
             enabled = false;
             markSkipped();
-            return;
+            return null;
         }
-        System.out.println("[TiDB] 开始登录");
         JSONObject bodyJson = JSONUtil.createObj();
         bodyJson.set("identifier", tidbUsername);
         bodyJson.set("password", tidbPassword);
@@ -91,55 +138,51 @@ public class TiDbCheckInTask extends CheckInTask {
                 .disableCookie()
                 .body(bodyJson.toString())
                 .execute()) {
-            if (!loginRes.isOk()) {
+            if (!loginRes.isOk() || StrUtil.isBlank(loginRes.getCookieValue("csrftoken"))) {
                 System.err.println("[TiDB] 登录失败，HTTP " + loginRes.getStatus());
                 addMessage("TiDB 签到失败，请查看日志");
                 markFailed();
-                return;
+                return null;
             }
-
-            JSONObject loginBody = toJSON(loginRes.body());
-            System.out.println("[TiDB] 登录结果：" + (loginBody == null ? "" : loginBody.getStr("detail")));
-            completeCheckIn(loginRes.getCookies(), loginRes.getCookieValue("csrftoken"));
+            return new Session(loginRes.getCookies(), loginRes.getCookieValue("csrftoken"));
         }
     }
 
-    private void runWithCookie() {
+    private Session cookieSession(boolean strict) {
         String cookieHeader = environment.get("TIDB_COOKIE");
         if (StrUtil.isBlank(cookieHeader)) {
-            System.out.println("[TiDB] Cookie 未配置，跳过签到");
             enabled = false;
             markSkipped();
-            return;
+            return null;
         }
         List<HttpCookie> cookies = parseCookies(cookieHeader);
         String csrfToken = cookieValue(cookies, "csrftoken");
-        if (StrUtil.isBlank(csrfToken)) {
-            System.err.println("[TiDB] Cookie 缺少 csrftoken");
+        if (StrUtil.isBlank(csrfToken) || (strict && StrUtil.isBlank(cookieValue(cookies, "ssid")))) {
+            System.err.println("[TiDB] Cookie 字段不完整");
             addMessage("TiDB 签到失败，请查看日志");
             markFailed();
-            return;
+            return null;
         }
-        System.out.println("[TiDB] 使用 Cookie 继续签到");
-        cookieMode = true;
-        completeCheckIn(cookies, csrfToken);
+        return new Session(cookies, csrfToken);
     }
 
-    private void completeCheckIn(List<HttpCookie> cookies, String csrfToken) {
-        Map<String, String> checkInHeaders = checkInHeaders();
-        checkInHeaders.put("x-csrftoken", csrfToken);
-        try (HttpResponse meRes = HttpRequest.get(userUrl).disableCookie().cookie(cookies)
+    private String readUsername(Session session) {
+        try (HttpResponse meRes = HttpRequest.get(userUrl).disableCookie().cookie(session.cookies())
                 .headerMap(checkInHeaders(), true)
-                .header("x-csrftoken", csrfToken).execute()) {
+                .header("x-csrftoken", session.csrfToken()).execute()) {
             if (meRes.isOk()) {
                 JSONObject userBody = toJSON(meRes.body());
                 JSONObject data = userBody == null ? null : userBody.getJSONObject("data");
-                if (data != null) {
-                    addMessage("用户名：", data.getStr("username"));
+                if (data != null && data.get("username") instanceof String name) {
+                    return name;
                 }
             }
         }
-        try (HttpResponse pointRes = HttpRequest.get(pointsUrl).disableCookie().cookie(cookies)
+        return null;
+    }
+
+    private void readPoints(Session session) {
+        try (HttpResponse pointRes = HttpRequest.get(pointsUrl).disableCookie().cookie(session.cookies())
                 .headerMap(checkInHeaders(), true).execute()) {
             if (pointRes.isOk()) {
                 JSONObject pointBody = toJSON(pointRes.body());
@@ -149,24 +192,26 @@ public class TiDbCheckInTask extends CheckInTask {
                 }
             }
         }
-        System.out.println("[TiDB] 开始签到");
+    }
+
+    private Outcome submit(Session session) {
+        Map<String, String> checkInHeaders = checkInHeaders();
+        checkInHeaders.put("x-csrftoken", session.csrfToken());
         // try-with-resources 包住整段：中间有 return，离开块时自动关闭响应。
         try (HttpResponse checkInRes = HttpRequest.post(checkInUrl)
                 .disableCookie()
-                .cookie(cookies)
+                .cookie(session.cookies())
                 .headerMap(checkInHeaders, true)
                 .execute()) {
             JSONObject checkInBody = toJSON(checkInRes.body());
             String detail = checkInBody == null ? "" : checkInBody.getStr("detail");
-            System.out.println("[TiDB] 签到结果：" + checkInRes.getStatus() + " " + detail);
             if (isSessionExpired(checkInRes.getStatus(), detail)) {
                 // 会话失效是真的失败：看板不能显示「正常」而正文写着「签到失败」。
                 // 以前这里只 addMessage + return，result 仍是 OK，于是同一份快照里
                 // headline 说「正常」、卡片说「Cookie 已失效」，自相矛盾。
                 addMessage(buildSessionExpiredBlock());
                 markFailed();
-                System.out.println("[TiDB] 签到任务结束");
-                return;
+                return Outcome.AUTH_FAILED;
             }
             JSONObject data = checkInBody == null ? null : checkInBody.getJSONObject("data");
             String message = StrUtil.trimToEmpty(detail);
@@ -180,7 +225,10 @@ public class TiDbCheckInTask extends CheckInTask {
                 markFailed();
                 addMessage("签到失败：HTTP " + checkInRes.getStatus() + "，"
                         + StrUtil.maxLength(StrUtil.blankToDefault(message, "无有效签到结果"), 120));
-                return;
+                // 已发出写请求。即使是 2xx，缺少可识别的业务回执也不能视为可重试的失败。
+                int status = checkInRes.getStatus();
+                boolean rejected = status >= 400 && status < 500 && status != 408 && checkInBody != null;
+                return rejected ? Outcome.REQUEST_FAILED : Outcome.UNCONFIRMED;
             }
             addMessage("签到结果：", StrUtil.blankToDefault(detail, "签到成功"));
             if (data != null && data.containsKey("points")) {
@@ -191,8 +239,8 @@ public class TiDbCheckInTask extends CheckInTask {
                 }
                 addMessage(points);
             }
+            return already ? Outcome.ALREADY_CHECKED_IN : Outcome.CHECKED_IN;
         }
-        System.out.println("[TiDB] 签到任务结束");
     }
 
     /**
