@@ -283,7 +283,7 @@ public class WatchaCheckInTaskTest {
         // 这里要验的是「休息日说清原因」，但静默周不是「整周不动」而是「只排 0-1 个活跃日」，
         // 所以今天是不是休息日取决于随机抽签——不能假设 QUIET_WEEK_RATE=1 就一定休息
         // （2026-12-06 实测：静默周抽中了那唯一一天，测试因此随机变红）。
-        // 改为遍历未来 14 天找一个真正的休息日，再断言那天的文案。
+        // 先找一个真正的休息日；今天是活跃日时只校验模型，休息日才跑任务验证文案。
         Map<String, String> environment = accountWithAi();
         environment.put("WATCHA_PUBLISH_POST", "false");
         environment.put("WATCHA_AUTO_REVIEW", "false");
@@ -308,8 +308,6 @@ public class WatchaCheckInTaskTest {
             WatchaReviewPlan.Rhythm rhythm = WatchaReviewPlan.rhythmOn(
                     restDay.toEpochDay(), 1.0d, seed);
             assertTrue("要说明是静默周：" + rhythm.describe(), rhythm.describe().contains("静默周"));
-            assertNotNull("要能给出下一个活跃日",
-                    WatchaReviewPlan.nextActiveDay(restDay, 1.0d, seed));
             return;
         }
 
@@ -318,7 +316,14 @@ public class WatchaCheckInTaskTest {
 
         String message = task.getMessageBlocks().toString();
         assertFalse("休息日不该报成「都已评过」：" + message, message.contains("推荐产品都已评过"));
-        assertTrue(message.contains("今日猹评：未安排（下次 " + WatchaReviewPlan.nextActiveDay(today, 1.0d, seed) + "）"));
+        assertTrue(message, message.contains("今日猹评：未安排"));
+        // 最多向后找 14 天，连续静默时允许没有下次日期，文案应省略它。
+        LocalDate nextActiveDay = WatchaReviewPlan.nextActiveDay(today, 1.0d, seed);
+        if (nextActiveDay == null) {
+            assertFalse(message, message.contains("（下次 "));
+        } else {
+            assertTrue(message, message.contains("今日猹评：未安排（下次 " + nextActiveDay + "）"));
+        }
         assertFalse(message.contains("节奏模型"));
         assertEquals(SiteResult.OK, task.getNotificationSection().getResult());
         assertEquals("休息日不该去挑产品", 0, reviewRequests.get());
